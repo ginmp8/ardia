@@ -206,7 +206,8 @@ Sync
   is for a different folder and resets what the phone knows about it (#15347).
 - `movePairing` puts back the `chainSeen` from before the folder check on purpose: a sync that ends during the check
   saw the old folder, not the new one (#15734).
-- Spaces belong to the Mac and are read-only on the phone. Bookmarks are add-only: the phone queues a SaveBookmark
+- Spaces belong to the Mac and are read-only on the phone. Deleting one there clears its history here
+  (`crates/sync/README.md` › Deleted Spaces). Bookmarks are add-only: the phone queues a SaveBookmark
   outbox item and never edits, moves or deletes.
 - Not in this pass: Google Drive transport and compaction on the phone.
 
