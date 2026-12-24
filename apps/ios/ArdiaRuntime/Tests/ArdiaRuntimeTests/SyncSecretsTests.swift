@@ -16,12 +16,17 @@ struct SyncSecretsTests {
       var readProblem: KeychainProblem?
       var locked = false
       var reads: Set<KeychainItem> = []
+      var stoppingDirectory: URL?
+      var ghostsAtFirstRead: [KeychainItem: [String]] = [:]
     }
 
     let state = Mutex(Stored())
 
     func read(_ item: KeychainItem) throws(KeychainProblem) -> Data {
       let result: Result<Data, KeychainProblem> = state.withLock { stored in
+        if let directory = stored.stoppingDirectory, stored.ghostsAtFirstRead[item] == nil {
+          stored.ghostsAtFirstRead[item] = SyncStopping.load(directory: directory)?.ghosts ?? []
+        }
         stored.reads.insert(item)
         if stored.locked { return .failure(.unavailable) }
         if let problem = stored.readProblem { return .failure(problem) }
@@ -593,6 +598,7 @@ struct SyncSecretsTests {
     try await working.session?.retire()
     try Data(#"{"enabled":true,"deviceId":"\#(device)","outOfSync":true}"#.utf8).write(to: expo)
     for name in SyncStopping.files {
+      try? FileManager.default.removeItem(at: directory.appending(path: name))
       try FileManager.default.createDirectory(at: directory.appending(path: name), withIntermediateDirectories: false)
     }
     try setReadable(false, LegacySyncPairing.retireFile, scratch)
@@ -609,6 +615,27 @@ struct SyncSecretsTests {
       #expect(try SyncPairingStore(directory: directory).load() == nil)
       #expect(try LegacySyncPairing.retiring(directory: directory) == [device, "oldexpo"])
     }
+    await runtime.close()
+  }
+
+  @Test("A changed Expo pairing replaces this one only once the old device and its ghosts are saved")
+  func replacedDeviceIsSavedFirst() async throws {
+    let scratch = try Scratch()
+    defer { scratch.remove() }
+    let (runtime, _) = await scratch.openRuntime()
+    let directory = scratch.paths.sync
+    _ = try writeExpo(scratch)
+    var current = try pair(scratch)
+    current.deviceId = "phoneold"
+    current.ghosts = ["phoneolder"]
+    try SyncPairingStore(directory: directory).save(current)
+    items.state.withLock { $0.stoppingDirectory = directory }
+    let sync = SyncCoordinator(runtime: runtime, paths: scratch.paths, deviceName: "iPhone", secrets: secrets)
+    await sync.start()
+    #expect(sync.pairing?.deviceId == device)
+    let savedFirst = items.state.withLock { $0.ghostsAtFirstRead[.expoSyncEntropy(deviceId: device)] }
+    #expect(savedFirst == ["phoneold", "phoneolder"])
+    #expect(SyncStopping.load(directory: directory)?.ghosts == ["phoneold", "phoneolder"])
     await runtime.close()
   }
 
