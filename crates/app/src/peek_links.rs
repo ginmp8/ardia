@@ -910,6 +910,7 @@ mod tests {
 
     #[test]
     fn open_link_in_incognito_opens_a_focused_private_window_and_the_next_link_joins_it() {
+        let _scope = crate::control_scope::ControlScope::isolated();
         let live = Live::new("engine-private-link");
         let personal = live.app.store().snapshot().profile_order[0].clone();
         live.engine_asks("incognito", "https://example.com/first");
@@ -963,6 +964,7 @@ mod tests {
 
     #[test]
     fn a_private_link_opens_web_and_file_addresses_of_any_length_and_nothing_else() {
+        let _scope = crate::control_scope::ControlScope::isolated();
         let live = Live::new("engine-private-link-kinds");
         for refused in [
             "javascript:alert(1)",
@@ -987,6 +989,7 @@ mod tests {
 
     #[test]
     fn a_private_link_never_joins_another_profiles_private_window() {
+        let _scope = crate::control_scope::ControlScope::isolated();
         let live = Live::new("engine-private-link-profile");
         let personal = live.app.store().snapshot().profile_order[0].clone();
         let work = live
@@ -1022,6 +1025,7 @@ mod tests {
 
     #[test]
     fn a_private_link_from_a_page_the_app_does_not_list_still_opens_privately() {
+        let _scope = crate::control_scope::ControlScope::isolated();
         let live = Live::new("engine-private-link-unlisted");
         live.engine
             .emit(engine::EngineEvent::Service(engine::ServiceEvent {
