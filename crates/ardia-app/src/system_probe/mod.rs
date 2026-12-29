@@ -2,29 +2,12 @@ use std::ffi::OsStr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-#[cfg(any(test, target_os = "linux"))]
-mod linux_login;
 #[cfg(any(test, windows))]
-mod windows_login;
+pub(crate) mod windows_login;
 
-#[cfg(not(target_os = "macos"))]
-mod browser;
-#[cfg(target_os = "linux")]
-#[path = "linux.rs"]
-mod platform;
-#[cfg(target_os = "macos")]
-#[path = "macos.rs"]
-mod platform;
-#[cfg(windows)]
-#[path = "windows.rs"]
-mod platform;
-#[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
-#[path = "unsupported.rs"]
-mod platform;
-
-pub use platform::{
-    SETTINGS_CAN_CHANGE_SYSTEM, app_version, is_default_browser, login_item, login_item_supported,
-    make_default_browser, set_open_at_login,
+pub use crate::platform::system_probe::{
+    app_version, is_default_browser, login_item, login_item_supported, make_default_browser,
+    set_open_at_login, settings_can_change_system,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -134,17 +117,29 @@ impl<T: Copy + PartialEq + Send + 'static> ProbeCache<T> {
         );
     }
 
-    pub fn forget(&self) -> u64 {
+    #[cfg(test)]
+    fn forget(&self) {
         let mut known = self.known.lock();
-        let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
+        self.generation.fetch_add(1, Ordering::AcqRel);
         *known = None;
-        generation
     }
 
-    pub fn reprobe(&self, probe: fn() -> T) -> T {
-        let generation = self.forget();
+    pub fn reprobe(&self, probe: impl FnOnce() -> T) -> T {
+        let generation = self.generation.fetch_add(1, Ordering::AcqRel) + 1;
         let value = probe();
-        self.store_if_current(value, generation);
+        let mut known = self.known.lock();
+        if self
+            .generation
+            .compare_exchange(
+                generation,
+                generation + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            Self::replace(&mut known, value);
+        }
         value
     }
 
@@ -187,7 +182,11 @@ impl<T: Copy + PartialEq + Send + 'static> ProbeCache<T> {
             .name("ardia-system-probe".into())
             .spawn(move || {
                 let _counting = carried.enter();
-                let changed = self.store_if_current(probe(), generation);
+                let value = {
+                    let _claim = crate::if_it_crashes::IfItCrashes(|| self.give_up());
+                    probe()
+                };
+                let changed = self.store_if_current(value, generation);
                 let stale = self.generation.load(Ordering::Acquire) != generation;
                 let waiters = {
                     let mut waiting = self.waiting.lock();
@@ -201,10 +200,16 @@ impl<T: Copy + PartialEq + Send + 'static> ProbeCache<T> {
                 }
             });
         if spawned.is_err() {
-            let mut waiting = self.waiting.lock();
-            self.refreshing.store(false, Ordering::Release);
-            waiting.clear();
+            self.give_up();
         }
+    }
+
+    fn give_up(&self) {
+        let mut waiting = self.waiting.lock();
+        self.refreshing.store(false, Ordering::Release);
+        let never_told = std::mem::take(&mut *waiting);
+        drop(waiting);
+        drop(never_told);
     }
 }
 
@@ -221,7 +226,7 @@ pub fn login_item_isolated(scratch: bool, data_dir_env: Option<&OsStr>) -> bool 
     scratch || data_dir_env.is_some_and(|dir| !dir.is_empty())
 }
 
-fn is_login_item_isolated() -> bool {
+pub(crate) fn is_login_item_isolated() -> bool {
     login_item_isolated(
         SCRATCH_INSTANCE.load(Ordering::Relaxed),
         std::env::var_os(ardia_state::persistence::DATA_DIR_ENV).as_deref(),
@@ -254,22 +259,43 @@ pub fn set_open_at_login_now(enabled: bool) -> bool {
 
 const DEFAULT_BROWSER_FRESH_FOR: Duration = Duration::from_secs(2);
 
-static DEFAULT_BROWSER: ProbeCache<bool> = ProbeCache::new(DEFAULT_BROWSER_FRESH_FOR);
+static DEFAULT_BROWSER: ProbeCache<Option<bool>> = ProbeCache::new(DEFAULT_BROWSER_FRESH_FOR);
+
+fn default_browser_status() -> Option<bool> {
+    settings_can_change_system().then(is_default_browser)
+}
 
 pub fn cached_default_browser(on_change: impl FnOnce() + Send + 'static) -> Option<bool> {
-    if !SETTINGS_CAN_CHANGE_SYSTEM {
-        return None;
-    }
-    DEFAULT_BROWSER.peek(is_default_browser, on_change)
+    DEFAULT_BROWSER
+        .peek(default_browser_status, on_change)
+        .flatten()
 }
 
 pub fn prewarm_default_browser_then(on_ready: impl FnOnce(bool) + Send + 'static) {
-    DEFAULT_BROWSER.prewarm_with(is_default_browser, on_ready);
+    DEFAULT_BROWSER.prewarm_with(default_browser_status, move |status| {
+        if let Some(is_default) = status {
+            on_ready(is_default);
+        }
+    });
 }
 
 pub fn reprobe_default_browser() -> bool {
-    DEFAULT_BROWSER.reprobe(is_default_browser)
+    reprobe_default_browser_status().unwrap_or(false)
+}
+
+pub(crate) fn reprobe_default_browser_status() -> Option<bool> {
+    DEFAULT_BROWSER.reprobe(default_browser_status)
 }
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+pub fn default_browser_probed() -> bool {
+    DEFAULT_BROWSER.known.lock().is_some()
+}
+
+#[cfg(test)]
+pub fn login_item_probed() -> bool {
+    LOGIN_ITEM.known.lock().is_some()
+}

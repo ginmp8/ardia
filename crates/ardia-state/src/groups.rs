@@ -1,7 +1,5 @@
-use crate::ids::{GroupId, ProfileId, TabId, WindowId};
 use crate::json::{self, Fields};
-use crate::macros::string_enum;
-use crate::model::Millis;
+use crate::{GroupId, Millis, ProfileId, TabId, WindowId, macros::string_enum};
 use indexmap::IndexMap;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
@@ -293,7 +291,7 @@ fn depths_by_index(groups: &Groups) -> Vec<usize> {
     known
 }
 
-fn depths(groups: &Groups) -> HashMap<&str, usize> {
+pub fn depths(groups: &Groups) -> HashMap<&str, usize> {
     let by_index = depths_by_index(groups);
     groups
         .keys()
@@ -1143,3 +1141,6 @@ mod tests {
         assert!(innermost.capacity() < tabs.len() * 4);
     }
 }
+
+#[cfg(kani)]
+mod proofs;

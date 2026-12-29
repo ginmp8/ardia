@@ -15,12 +15,7 @@ use crate::plugins::os_fs::FileLock;
 
 mod connection;
 mod folder;
-#[cfg(target_os = "macos")]
-#[path = "macos.rs"]
-mod platform;
-#[cfg(not(target_os = "macos"))]
-#[path = "linux.rs"]
-mod platform;
+use crate::platform::socket_access as platform;
 
 pub use connection::{ExpiringWriter, expired, read_timeout};
 pub use folder::{ancestor_problem, folder_problem, lock_path};
@@ -135,6 +130,13 @@ impl ControlServer {
             copies.push(wake.as_fd().try_clone_to_owned().expect("wake copy"));
         }
         copies
+    }
+
+    pub fn stop_accepting(&self) {
+        self.stop.store(true, Ordering::Release);
+        if let Some(wake) = &self.wake {
+            let _ = wake.shutdown(std::net::Shutdown::Both);
+        }
     }
 
     pub fn healthy(&self) -> bool {
@@ -279,4 +281,4 @@ fn admit(
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

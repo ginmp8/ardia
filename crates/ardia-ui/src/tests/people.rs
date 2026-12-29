@@ -123,7 +123,7 @@ fn custom_filter_sheet_names_a_bad_term_then_sets_and_clears_the_query(cx: &mut 
     assert_eq!(asked(&browser), ["draft:false", ""]);
 }
 
-struct SmartServices;
+pub(super) struct SmartServices;
 
 impl crate::primitives::text_editing::TextFieldServices for SmartServices {
     fn show_menu(
@@ -151,6 +151,16 @@ impl crate::primitives::text_editing::TextFieldServices for SmartServices {
         false
     }
     fn set_secure_input(&self, _: bool) {}
+    fn text_replacements(&self) -> Vec<(String, String)> {
+        [
+            ("omw", "On my way!"),
+            ("nt", "note"),
+            ("x", "y"),
+            ("y", "x"),
+        ]
+        .map(|(from, to)| (from.to_owned(), to.to_owned()))
+        .to_vec()
+    }
     fn substitution_defaults(&self) -> crate::primitives::text_editing::Substitutions {
         crate::primitives::text_editing::Substitutions {
             quotes: true,
@@ -214,8 +224,9 @@ fn icon_picker_searches_and_sets_the_profile_icon(cx: &mut TestAppContext) {
         people(&browser, cx, |layer| layer.picking_for().cloned()),
         Some(id.clone())
     );
-    assert!(browser.bounds(cx, "icon-picker").is_some());
-    assert!(browser.bounds(cx, "icon-grid").is_some());
+    let panel = browser.drawn(cx, "icon-picker");
+    let grid = browser.drawn(cx, "icon-grid");
+    assert_eq!(grid.left() - panel.left(), panel.right() - grid.right());
     browser.typed(cx, "rocket");
     browser.keys(cx, "enter");
     assert_eq!(
@@ -312,7 +323,9 @@ fn switcher_cell_width(browser: &Browser, cx: &mut TestAppContext, id: &ProfileI
 #[gpui::test]
 fn the_active_profile_keeps_its_icon_when_the_others_fall_back_to_dots(cx: &mut TestAppContext) {
     let browser = Browser::open(cx);
-    for name in ["Work", "Home", "Gym", "Music", "Travel", "Games", "Study"] {
+    for name in [
+        "Work", "Home", "Gym", "Music", "Travel", "Games", "Study", "Books",
+    ] {
         browser.act(
             cx,
             ardia_state::Action::CreateProfile {
@@ -324,8 +337,8 @@ fn the_active_profile_keeps_its_icon_when_the_others_fall_back_to_dots(cx: &mut 
     }
     let order = browser.state().profile_order.clone();
     assert!(
-        order.len() >= 8,
-        "eight profiles overflow the default footer"
+        order.len() >= 9,
+        "nine profiles overflow the default footer"
     );
     let active = order[3].clone();
     browser.act(

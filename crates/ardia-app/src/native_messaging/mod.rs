@@ -2,22 +2,13 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
-use parking_lot::Mutex;
-use serde_json::{Map, Value, json};
+use serde_json::{Map, Value};
 
-#[cfg(any(target_os = "linux", test))]
-mod linux;
-#[cfg(target_os = "macos")]
-mod macos;
-#[cfg(not(target_os = "linux"))]
-mod private_folder;
-mod stamp;
 mod system;
 
-#[cfg(target_os = "linux")]
-pub use linux::watch::{LinuxHostWatch, sync_at_launch};
-#[cfg(target_os = "macos")]
-pub use macos::sync_at_launch;
+pub(crate) use crate::native_messaging_probe::LAUNCH_PROBE;
+pub use crate::native_messaging_probe::{Probe, launch_props};
+pub use crate::platform::native_messaging::*;
 use stamp::{TargetFingerprint, observe_target};
 pub use system::{
     CHROME_SYSTEM_DIR, KnownHost, Places, SYSTEM_REGISTERED, built_in_manifest, known_hosts,
@@ -30,35 +21,6 @@ pub const MANAGED_DIGESTS: &str = ".ardia-managed-digests.json";
 pub const SYNC_STAMP: &str = ".ardia-native-messaging-stamp.json";
 pub const ACTIVATION_RESYNC_DELAY: Duration = Duration::from_secs(2);
 const MAX_MANIFEST_BYTES: u64 = 64 * 1024;
-const MAX_COUNTED: usize = 16;
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-pub struct Probe {
-    pub found: usize,
-    pub registered: usize,
-    pub kept_theirs: usize,
-    pub missing: usize,
-    pub unusable: usize,
-}
-
-impl Probe {
-    pub fn props(&self) -> Map<String, Value> {
-        let count = |n: usize| json!(n.min(MAX_COUNTED));
-        Map::from_iter([
-            ("native_messaging_hosts".to_owned(), count(self.found)),
-            (
-                "native_messaging_registered".to_owned(),
-                count(self.registered),
-            ),
-            (
-                "native_messaging_kept_theirs".to_owned(),
-                count(self.kept_theirs),
-            ),
-            ("native_messaging_missing".to_owned(), count(self.missing)),
-            ("native_messaging_unusable".to_owned(), count(self.unusable)),
-        ])
-    }
-}
 
 pub fn host_name_is_valid(name: &str) -> bool {
     !name.is_empty()
@@ -75,10 +37,7 @@ fn manifest_path(dir: &Path, name: &str) -> PathBuf {
 }
 
 fn is_executable(path: &str) -> bool {
-    let Ok(c_path) = std::ffi::CString::new(path) else {
-        return false;
-    };
-    Path::new(path).is_file() && unsafe { libc::access(c_path.as_ptr(), libc::X_OK) == 0 }
+    ardia_fs::fs_modes::is_runnable_file(Path::new(path))
 }
 
 pub fn is_usable(manifest: &Value, name: &str) -> bool {
@@ -127,7 +86,7 @@ fn read_capped_file(file: std::fs::File) -> std::io::Result<Option<Vec<u8>>> {
     Ok((bytes.len() as u64 <= MAX_MANIFEST_BYTES).then_some(bytes))
 }
 
-fn read_capped_with(path: &Path, follow: bool) -> std::io::Result<Option<Vec<u8>>> {
+pub(crate) fn read_capped_with(path: &Path, follow: bool) -> std::io::Result<Option<Vec<u8>>> {
     let Some((file, _)) = open_capped(path, follow)? else {
         return Ok(None);
     };
@@ -305,13 +264,7 @@ fn still_ours(path: &Path, recorded: Option<&BTreeSet<String>>, legacy: bool) ->
     }
 }
 
-struct TargetDirectory {
-    path: PathBuf,
-    #[cfg(target_os = "linux")]
-    _dir_fd: std::fs::File,
-}
-
-fn sync_manifests(
+pub(crate) fn sync_manifests(
     user_data_dir: &Path,
     hosts: BTreeMap<String, Vec<u8>>,
     unusable: usize,
@@ -419,7 +372,7 @@ fn sync_manifests(
     }
 }
 
-fn probe(dir: &Path, hosts: &BTreeMap<String, Vec<u8>>, unusable: usize) -> Probe {
+pub(crate) fn probe(dir: &Path, hosts: &BTreeMap<String, Vec<u8>>, unusable: usize) -> Probe {
     let managed = read_managed(dir);
     let mut probe = Probe {
         found: hosts.len(),
@@ -438,15 +391,3 @@ fn probe(dir: &Path, hosts: &BTreeMap<String, Vec<u8>>, unusable: usize) -> Prob
     }
     probe
 }
-
-static LAUNCH_PROBE: Mutex<Option<Probe>> = Mutex::new(None);
-
-pub fn launch_props() -> Map<String, Value> {
-    LAUNCH_PROBE
-        .lock()
-        .map(|probe| probe.props())
-        .unwrap_or_default()
-}
-
-#[cfg(test)]
-mod tests;

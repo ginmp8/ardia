@@ -3,10 +3,13 @@ use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use ardia_engine::LinkActivation;
+use ardia_state::platform::PlatformProfile;
+
 use crate::cli::LaunchConfig;
 
 #[cfg(unix)]
-mod unix;
+pub(crate) mod unix;
 #[cfg(windows)]
 mod windows;
 
@@ -15,6 +18,7 @@ use unix as platform;
 #[cfg(windows)]
 use windows as platform;
 
+pub(crate) use platform::finish_queued;
 pub use platform::{claim_queued, discard_queued, enqueue, take_queued};
 #[cfg(unix)]
 pub use unix::SYSTEM_ALIASES;
@@ -63,20 +67,61 @@ pub fn queueable(urls: &[String]) -> Vec<&String> {
         .collect()
 }
 
+#[derive(Debug)]
+pub(crate) struct QueuedRecord {
+    pub file: PathBuf,
+    pub urls: Vec<String>,
+}
+
 pub fn deliver_queued(
     data_dir: &Path,
     first: Option<&str>,
     coordinator: &crate::coordinator::AppCoordinator,
 ) -> usize {
-    let Some(queue) = launch_queue(data_dir) else {
-        return 0;
-    };
+    launch_queue(data_dir).map_or(0, |queue| deliver_queued_in(&queue, first, coordinator))
+}
+
+pub(crate) fn deliver_queued_from_a_worker(
+    data_dir: PathBuf,
+    coordinator: &std::sync::Arc<crate::coordinator::AppCoordinator>,
+) {
+    on_a_worker(coordinator, move |coordinator| {
+        deliver_queued(&data_dir, None, coordinator);
+    });
+}
+
+pub(crate) fn on_a_worker(
+    coordinator: &std::sync::Arc<crate::coordinator::AppCoordinator>,
+    deliver: impl FnOnce(&crate::coordinator::AppCoordinator) + Send + 'static,
+) {
+    let weak = coordinator.weak();
+    let started =
+        crate::counted::thread_under("ardia-queued-links", crate::counted::token(), move || {
+            if let Some(coordinator) = weak.upgrade() {
+                deliver(&coordinator);
+            }
+        });
+    if let Err(problem) = started {
+        log::warn!("the links another launch left wait for the next start: {problem}");
+    }
+}
+
+pub(crate) fn deliver_queued_in(
+    queue: &Path,
+    first: Option<&str>,
+    coordinator: &crate::coordinator::AppCoordinator,
+) -> usize {
+    let records = &coordinator.queued_records;
+    let _one_delivery = records.one_delivery();
     let mut count = 0;
     let quitting = || coordinator.is_shutting_down();
-    platform::take_queued_each(&queue, first, quitting, |urls| {
-        if !urls.is_empty() {
-            count += urls.len();
-            coordinator.queue_urls(urls);
+    let is_opening = |file: &Path| records.is_opening(file);
+    platform::take_queued_each(queue, first, quitting, is_opening, |record| {
+        if record.urls.is_empty() {
+            finish_queued(&record.file);
+        } else {
+            count += record.urls.len();
+            coordinator.queue_record(record);
         }
     });
     if count > 0 {
@@ -90,11 +135,16 @@ pub fn deliver_queued(
 pub struct InstanceLock {
     file: File,
     path: PathBuf,
+    never_opened: bool,
 }
 
 impl InstanceLock {
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    pub fn never_opened(&self) -> bool {
+        self.never_opened
     }
 }
 
@@ -108,6 +158,17 @@ impl Drop for InstanceLock {
 pub enum Claim {
     Ours(InstanceLock),
     Taken { pid: Option<u32> },
+}
+
+fn write_over<F: Write + Seek>(
+    file: &mut F,
+    text: &str,
+    shorten: impl FnOnce(&F, u64) -> io::Result<()>,
+) -> io::Result<()> {
+    file.seek(SeekFrom::Start(0))?;
+    file.write_all(text.as_bytes())?;
+    file.flush()?;
+    shorten(file, text.len() as u64)
 }
 
 pub fn claim(data_dir: &Path) -> io::Result<Claim> {
@@ -127,18 +188,35 @@ pub fn claim(data_dir: &Path) -> io::Result<Claim> {
     platform::verify_lock_metadata(&path, &meta)?;
     match file.try_lock() {
         Ok(()) => {
-            file.set_len(0)?;
-            file.seek(SeekFrom::Start(0))?;
-            writeln!(file, "{}", std::process::id())?;
-            file.flush()?;
+            let never_opened = file.metadata()?.len() == 0;
+            write_over(
+                &mut file,
+                &format!("{}\n", std::process::id()),
+                File::set_len,
+            )?;
             platform::record_lock_pid(&path);
-            Ok(Claim::Ours(InstanceLock { file, path }))
+            Ok(Claim::Ours(InstanceLock {
+                file,
+                path,
+                never_opened,
+            }))
         }
         Err(TryLockError::WouldBlock) => Ok(Claim::Taken {
             pid: platform::read_lock_pid(&path, &mut file),
         }),
         Err(TryLockError::Error(problem)) => Err(problem),
     }
+}
+
+fn launch_activation(background: bool, env: impl Fn(&str) -> Option<String>) -> LinkActivation {
+    if background {
+        return LinkActivation::Background;
+    }
+    ["XDG_ACTIVATION_TOKEN", "DESKTOP_STARTUP_ID"]
+        .into_iter()
+        .filter_map(env)
+        .find(|token| LinkActivation::valid_token(token))
+        .map_or(LinkActivation::Normal, LinkActivation::Token)
 }
 
 pub fn hand_off(config: &mut LaunchConfig, pid: Option<u32>) -> i32 {
@@ -158,13 +236,28 @@ pub fn hand_off_with(
     );
     let folder = config.data_dir.display();
     if config.startup.ipc {
+        if let Some(code) = platform::forward_launch_window(config, wait, queue, &who) {
+            return code;
+        }
         let asked = config.open_urls.len();
         let mut deliveries = vec![LinkDelivery::Pending; asked];
+        let activation = if PlatformProfile::current()
+            .capabilities
+            .launch_carries_an_activation_token()
+        {
+            launch_activation(
+                config.background || config.switches.iter().any(|s| s == "--open-in-background"),
+                |key| std::env::var(key).ok(),
+            )
+        } else {
+            LinkActivation::Normal
+        };
         let result = platform::forward_recording(
             &config.socket_path(),
             &config.open_urls,
             &mut deliveries,
             wait,
+            activation,
         );
         let accepted = accepted_links(&deliveries);
         platform::after_forward(&mut config.open_urls, &deliveries);
@@ -199,13 +292,21 @@ pub fn hand_off_with(
     1
 }
 
+#[cfg(test)]
 pub fn forward_lines(
     reader: &mut impl io::BufRead,
     writer: &mut impl Write,
     urls: &[String],
 ) -> usize {
     let mut deliveries = vec![LinkDelivery::Pending; urls.len()];
-    forward_lines_before(reader, writer, urls, &mut deliveries, || true);
+    forward_lines_before(
+        reader,
+        writer,
+        urls,
+        &mut deliveries,
+        LinkActivation::Normal,
+        || true,
+    );
     accepted_links(&deliveries)
 }
 
@@ -236,12 +337,20 @@ fn send_link(
     id: usize,
     url: &str,
     delivery: &mut LinkDelivery,
+    activation: LinkActivation,
 ) -> io::Result<LinkReply> {
     use std::io::BufRead;
 
     use serde_json::{Value, json};
 
-    let request = json!({ "id": id, "method": "open_url", "params": { "url": url } });
+    let mut request = json!({ "id": id, "method": "open_url", "params": { "url": url } });
+    match activation {
+        LinkActivation::Token(token) => request["activationToken"] = Value::String(token),
+        LinkActivation::Background | LinkActivation::Behind => {
+            request["focus"] = Value::Bool(false);
+        }
+        LinkActivation::Normal => {}
+    }
     let frame = format!("{request}\n");
     if let Err(problem) = writer.write_all(frame.as_bytes()) {
         return if pipe_disconnected(&problem) {
@@ -319,6 +428,7 @@ pub(super) fn forward_lines_before(
     writer: &mut impl Write,
     urls: &[String],
     deliveries: &mut [LinkDelivery],
+    mut activation: LinkActivation,
     mut begin: impl FnMut() -> bool,
 ) -> LinkAttempt {
     for (index, (url, delivery)) in urls.iter().zip(deliveries).enumerate() {
@@ -328,7 +438,14 @@ pub(super) fn forward_lines_before(
         if !begin() {
             break;
         }
-        match send_link(reader, writer, index, url, delivery) {
+        match send_link(
+            reader,
+            writer,
+            index,
+            url,
+            delivery,
+            activation.take_for_link(),
+        ) {
             Ok(LinkReply::Opened) => *delivery = LinkDelivery::Opened,
             Ok(LinkReply::Refused) => {}
             Ok(LinkReply::Full) => {
@@ -347,13 +464,67 @@ pub(super) fn forward_lines_before(
 
 pub fn forward(socket: &Path, urls: &[String], wait: Duration) -> io::Result<usize> {
     let mut deliveries = vec![LinkDelivery::Pending; urls.len()];
-    platform::forward_recording(socket, urls, &mut deliveries, wait)?;
+    platform::forward_recording(socket, urls, &mut deliveries, wait, LinkActivation::Normal)?;
     Ok(accepted_links(&deliveries))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_launch_prefers_a_bounded_xdg_token_and_skips_hidden_launches() {
+        let read = |xdg: &str, legacy: &str, hidden| {
+            launch_activation(hidden, |name| match name {
+                "XDG_ACTIVATION_TOKEN" => Some(xdg.into()),
+                "DESKTOP_STARTUP_ID" => Some(legacy.into()),
+                _ => None,
+            })
+        };
+        assert_eq!(
+            read("abc-123", "other", false),
+            LinkActivation::Token("abc-123".into())
+        );
+        for invalid in ["", "a b", "a\n", "bad\0", "é", &"x".repeat(1025)] {
+            assert_eq!(
+                read(invalid, "id_TIME1", false),
+                LinkActivation::Token("id_TIME1".into())
+            );
+            assert_eq!(read(invalid, invalid, false), LinkActivation::Normal);
+        }
+        assert_eq!(read("abc", "other", true), LinkActivation::Background);
+    }
+
+    #[test]
+    fn a_token_crosses_the_socket_once_without_changing_legacy_params() {
+        let mut reader = io::Cursor::new(
+            b"{\"id\":0,\"result\":{\"opened\":true}}\n{\"id\":1,\"result\":{\"opened\":true}}\n",
+        );
+        let mut written = Vec::new();
+        let mut deliveries = [LinkDelivery::Pending; 2];
+        let activation = LinkActivation::Token("a-123".into());
+        forward_lines_before(
+            &mut reader,
+            &mut written,
+            &["https://a/".into(), "https://b/".into()],
+            &mut deliveries,
+            activation.clone(),
+            || true,
+        );
+        assert_eq!(deliveries, [LinkDelivery::Opened; 2]);
+        let mut requests = written
+            .split(|b| *b == b'\n')
+            .map(|line| crate::control_protocol::parse_request(line).unwrap());
+        let first = requests.next().unwrap();
+        assert_eq!(first.params, serde_json::json!({"url":"https://a/"}));
+        let expected = if ardia_platform::OsKind::current().is_linux() {
+            activation
+        } else {
+            LinkActivation::Normal
+        };
+        assert_eq!(first.activation, expected);
+        assert_eq!(requests.next().unwrap().activation, LinkActivation::Normal);
+    }
 
     #[test]
     fn a_handoff_only_retries_disconnects_before_a_complete_write() {
@@ -377,6 +548,7 @@ mod tests {
                 &mut ClosedWriter,
                 &urls,
                 &mut deliveries,
+                LinkActivation::Normal,
                 || true,
             ),
             LinkAttempt::Unsent
@@ -391,6 +563,7 @@ mod tests {
                     &mut written,
                     &urls,
                     &mut deliveries,
+                    LinkActivation::Normal,
                     || true,
                 ),
                 LinkAttempt::Done
@@ -410,6 +583,7 @@ mod tests {
                 &mut Vec::new(),
                 &["https://example.com/".into()],
                 &mut deliveries,
+                LinkActivation::Normal,
                 || true,
             ),
             LinkAttempt::Full
@@ -497,6 +671,52 @@ mod tests {
             matches!(claim(dir.path()).unwrap(), Claim::Ours(_)),
             "the folder frees up on exit"
         );
+    }
+
+    #[test]
+    fn a_used_folder_is_known_as_used_even_when_the_pid_cannot_be_written() {
+        struct Full(io::Cursor<Vec<u8>>);
+        impl Write for Full {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(io::ErrorKind::StorageFull.into())
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+        impl Seek for Full {
+            fn seek(&mut self, to: SeekFrom) -> io::Result<u64> {
+                self.0.seek(to)
+            }
+        }
+        let shortened = std::cell::Cell::new(false);
+        let mut full = Full(io::Cursor::new(b"4194304\n".to_vec()));
+        let refused = write_over(&mut full, "7\n", |_, _| {
+            shortened.set(true);
+            Ok(())
+        });
+        assert_eq!(
+            refused.expect_err("a full disk").kind(),
+            io::ErrorKind::StorageFull
+        );
+        assert!(!shortened.get(), "the old pid is the mark of a used folder");
+    }
+
+    #[test]
+    fn only_the_first_claim_of_a_folder_is_its_first_and_the_pid_replaces_a_longer_one() {
+        let dir = tempfile::tempdir().expect("dir");
+        let data = dir.path().join("data");
+        for first in [true, false] {
+            let Claim::Ours(lock) = claim(&data).expect("claimed") else {
+                panic!("nothing else holds the folder");
+            };
+            assert_eq!(lock.never_opened(), first);
+            let path = lock.path().to_path_buf();
+            drop(lock);
+            let written = std::fs::read_to_string(&path).expect("the lock");
+            assert_eq!(written, format!("{}\n", std::process::id()));
+            std::fs::write(&path, "429496729500000\n").expect("a longer pid");
+        }
     }
 
     #[test]

@@ -164,6 +164,9 @@ fn rules_group(view: &SettingsWindowView, hooks: &[LinkHookRow]) -> AnyElement {
         .description(match rules.len() + hooks.len() {
             0 => Some("Add one to send links from an app, or links to a site, to a profile."),
             1 => None,
+            _ if rules.len() > 1 => {
+                Some("The first rule that matches a link decides where it opens. Drag to reorder.")
+            }
             _ => Some("The first rule that matches a link decides where it opens."),
         });
     if !hooks.is_empty() {
@@ -256,7 +259,7 @@ fn test_group(view: &SettingsWindowView, hooks: &[LinkHookRow]) -> AnyElement {
         RowSpec::new("setting:automations.testLink")
             .anchor("automations.testLink")
             .title("Test a link")
-            .control(popup(view, "auto:testApp", 180., false, items))
+            .control(popup(view, ("auto:testApp", "From"), 180., false, items))
             .render(view),
         RowSpec::new("test-link-row")
             .title_element(field(
@@ -268,6 +271,17 @@ fn test_group(view: &SettingsWindowView, hooks: &[LinkHookRow]) -> AnyElement {
         shown.render(view),
     ];
     group(&p, rows)
+}
+
+pub fn fallback_group_shown(state: &ardia_state::BrowserState) -> bool {
+    matches!(
+        &state.air_traffic.fallback,
+        Some(Target {
+            profile_id: Some(profile),
+            open: OpenAs::Tab,
+            ..
+        }) if state.profiles.contains_key(profile)
+    )
 }
 
 fn fallback_group(view: &SettingsWindowView) -> AnyElement {
@@ -310,7 +324,13 @@ fn fallback_group(view: &SettingsWindowView) -> AnyElement {
         } else {
             fallback.is_none().then_some(NO_FALLBACK)
         })
-        .control(popup(view, "auto:fallback", 180., false, items));
+        .control(popup(
+            view,
+            ("auto:fallback", "Links no rule catches"),
+            180.,
+            false,
+            items,
+        ));
     if let Some(current) = &fallback {
         let open_items = OPEN_CHOICES
             .iter()
@@ -322,16 +342,21 @@ fn fallback_group(view: &SettingsWindowView) -> AnyElement {
                 )
             })
             .collect();
-        fallback_row =
-            fallback_row.control(popup(view, "auto:fallbackOpen", 120., false, open_items));
+        fallback_row = fallback_row.control(popup(
+            view,
+            ("auto:fallbackOpen", "As"),
+            120.,
+            false,
+            open_items,
+        ));
     }
     let mut rows = vec![fallback_row.render(view)];
-    if let Some(Target {
-        profile_id: Some(profile),
-        open: OpenAs::Tab,
-        group_key,
-    }) = &fallback
-        && view.state.profiles.contains_key(profile)
+    if fallback_group_shown(&view.state)
+        && let Some(Target {
+            profile_id: Some(profile),
+            group_key,
+            ..
+        }) = &fallback
     {
         let gone = group_key
             .as_deref()
@@ -343,7 +368,7 @@ fn fallback_group(view: &SettingsWindowView) -> AnyElement {
                 .description(gone.then(|| crate::i18n::t(FALLBACK_GROUP_CLOSED)))
                 .control(popup(
                     view,
-                    "auto:fallbackGroup",
+                    ("auto:fallbackGroup", "Tab group"),
                     180.,
                     false,
                     group_choices(&view.state, profile, group_key.as_deref(), "fallbackGroup"),
@@ -358,24 +383,13 @@ fn app_links(view: &SettingsWindowView) -> AnyElement {
     let p = view.look.p;
     let profile = app_links_profile(view);
     let picker = (view.state.profile_order.len() >= 2).then(|| {
-        popup(
+        crate::settings::panes::profile_popup(
             view,
             "auto:appLinksProfile",
+            "Profile",
+            profile.as_str(),
             120.,
-            false,
-            view.state
-                .profile_order
-                .iter()
-                .filter_map(|id| view.state.profiles.get(id).map(|p| (id, p)))
-                .map(|(id, record)| {
-                    Choice::new(
-                        record.name.clone(),
-                        *id == profile,
-                        command("appLinksProfile", id.as_str()),
-                    )
-                    .verbatim()
-                })
-                .collect(),
+            |id| command("appLinksProfile", id),
         )
     });
     let header = section_header_with(

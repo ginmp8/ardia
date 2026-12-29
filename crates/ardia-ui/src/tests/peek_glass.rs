@@ -3,7 +3,7 @@ use ardia_state::settings::SettingsPatch;
 use gpui::{Bounds, Pixels, Rgba, ScaledPixels, TestAppContext};
 
 use super::support::MacGlass;
-use super::support::{Browser, FRAME, InWindow, settle};
+use super::support::{Browser, FRAME, InWindow, SteppedClock, settle};
 use crate::host::UiHost as _;
 
 #[derive(Debug)]
@@ -20,6 +20,39 @@ fn open(cx: &mut TestAppContext, settings: SettingsPatch) -> Browser {
     browser.patch(cx, settings.set("glassTintAmount", 0.5));
     browser.redraw(cx);
     browser
+}
+
+#[gpui::test]
+fn the_empty_split_picker_uses_one_command_glass_panel(cx: &mut TestAppContext) {
+    let _clock = SteppedClock::start();
+    let browser = open(cx, SettingsPatch::new());
+    browser.act(
+        cx,
+        Action::OpenSplitPane {
+            window: browser.window.clone(),
+            side: ardia_state::splits::SplitSide::Right,
+            url: None,
+        },
+    );
+    settle(&browser, cx);
+    let panel = browser.drawn(cx, "split-empty-panel");
+    assert_eq!(glass_in(&browser, cx, panel).native, 1);
+    cx.in_window(browser.handle.into(), |_, window, _| {
+        let panel = panel.scale(window.scale_factor());
+        let scene = window.rendered_scene().flatten_groups();
+        let rims = scene
+            .paths
+            .iter()
+            .filter(|path| {
+                let edge = path.painted_bounds();
+                (edge.left() - panel.left()).0.abs() <= 2.
+                    && (edge.top() - panel.top()).0.abs() <= 2.
+                    && (edge.right() - panel.right()).0.abs() <= 2.
+                    && (edge.bottom() - panel.bottom()).0.abs() <= 2.
+            })
+            .count();
+        assert_eq!(rims, 1, "one highlight follows the entire picker");
+    });
 }
 
 fn pin_two_tiles(browser: &Browser, cx: &mut TestAppContext) {
@@ -144,7 +177,7 @@ fn chips_rest_on_the_card(
             .any(|region| inside(region.bounds, scale, chip));
         assert!(
             !has_native_chip,
-            "{label}: command bar chips stay painted surface glass on the opaque card ({card:?}) so they never detach during motion"
+            "{label}: command bar chips stay on the card ({card:?}) so they never detach during motion"
         );
     });
 }
@@ -155,7 +188,48 @@ fn horizontal(browser: &Browser, cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn command_glass_keeps_one_plate_and_the_same_body_width_across_the_morph(cx: &mut TestAppContext) {
+    let _clock = SteppedClock::start();
+    let browser = open(cx, SettingsPatch::new().set("addressBar", "sidebar"));
+    browser.new_tab(cx, "https://news.example/story");
+    browser.keys(cx, "cmd-l");
+    let mut samples = Vec::new();
+    for _ in 0..12 {
+        crate::sidebar::motion_clock::advance(FRAME);
+        cx.executor().advance_clock(FRAME);
+        cx.run_until_parked();
+        browser.redraw(cx);
+        let panel = browser.drawn(cx, "command-panel");
+        let body = browser.drawn(cx, "command-body");
+        let id = cx.in_window(browser.handle.into(), |_, window, _| {
+            let mut plates = window
+                .rendered_scene()
+                .liquid_glass_regions
+                .iter()
+                .filter(|region| {
+                    region.style == gpui::LiquidGlassStyle::Regular
+                        && same_box(region.bounds, window.scale_factor(), panel)
+                });
+            let id = plates.next().expect("command glass").id;
+            assert!(plates.next().is_none());
+            id
+        });
+        samples.push((id, body.size.width, panel.size.width));
+    }
+    let (plate, width, settled) = *samples.last().unwrap();
+    assert!(samples[0].2 < settled);
+    assert_eq!(width, settled);
+    assert!(
+        samples
+            .iter()
+            .all(|(id, body, _)| *id == plate && *body == width),
+        "{samples:?}"
+    );
+}
+
+#[gpui::test]
 fn the_command_bar_chips_rest_on_the_card_in_every_layout(cx: &mut TestAppContext) {
+    let _clock = SteppedClock::start();
     for (minimal, top, keys) in [
         (false, false, "cmd-t"),
         (false, false, "cmd-l"),
@@ -178,6 +252,7 @@ fn the_command_bar_chips_rest_on_the_card_in_every_layout(cx: &mut TestAppContex
 
 #[gpui::test]
 fn the_new_tab_hero_chips_rest_on_its_card(cx: &mut TestAppContext) {
+    let _clock = SteppedClock::start();
     for top in [false, true] {
         let browser = open(cx, SettingsPatch::new());
         if top {
@@ -200,7 +275,8 @@ fn the_new_tab_hero_chips_rest_on_its_card(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn command_t_on_a_new_tab_page_draws_one_search_box_with_native_chips(cx: &mut TestAppContext) {
+fn command_t_on_a_new_tab_page_draws_one_search_box_without_nested_glass(cx: &mut TestAppContext) {
+    let _clock = SteppedClock::start();
     for top in [false, true] {
         let label = format!("horizontal {top}");
         let browser = open(cx, SettingsPatch::new());
@@ -305,6 +381,7 @@ fn new_tab_page_reported(browser: &Browser, cx: &mut TestAppContext) {
 fn chip_glass_and_its_shadow_cut_out_follow_the_chip_on_every_frame_of_a_sidebar_toggle(
     cx: &mut TestAppContext,
 ) {
+    let _clock = SteppedClock::start();
     for (minimal, floating, fresh, key) in [
         (true, false, false, true),
         (false, false, false, true),
@@ -334,7 +411,6 @@ fn chip_glass_and_its_shadow_cut_out_follow_the_chip_on_every_frame_of_a_sidebar
         let mut last = None;
         for step in 0..40 {
             crate::sidebar::motion_clock::advance(FRAME);
-            std::thread::sleep(FRAME);
             cx.executor().advance_clock(FRAME);
             cx.run_until_parked();
             let (scale, frame) = drawn_frame(&browser, cx, true);

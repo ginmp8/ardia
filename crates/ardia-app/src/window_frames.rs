@@ -5,12 +5,7 @@ use ardia_state::model::Frame;
 use ardia_state::windows::WindowKind;
 use ardia_ui::UtilityWindowKind;
 
-#[cfg(target_os = "macos")]
-#[path = "window_frames/macos/mod.rs"]
-mod platform;
-#[cfg(not(target_os = "macos"))]
-#[path = "window_frames/fallback.rs"]
-mod platform;
+use crate::platform::window_frames as platform;
 
 pub use crate::acted_full_screen::Rect;
 pub use platform::*;
@@ -107,6 +102,7 @@ pub fn utility_placement(
     Some(ardia_ui::UtilityPlacement {
         origin,
         size: [size[0] as f32, size[1] as f32],
+        shown: false,
     })
 }
 
@@ -166,6 +162,7 @@ pub struct Placement<'a> {
     pub display: Option<&'a str>,
     pub little_size: [f64; 2],
     pub pointer: Option<[f64; 2]>,
+    pub first_opening: bool,
 }
 
 pub type FrameSink = std::rc::Rc<dyn Fn(WindowId, Frame, bool)>;

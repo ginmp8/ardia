@@ -54,12 +54,6 @@ fn a_holder_is_known_by_its_start_and_not_by_the_wall_clock() {
     assert_eq!(parse_holder(""), None);
 }
 
-#[cfg(any(target_os = "macos", windows))]
-#[test]
-fn a_lease_written_before_this_process_started_belongs_to_a_reused_pid() {
-    assert!(!process_live_since(std::process::id(), 0));
-}
-
 #[test]
 fn a_pid_of_zero_or_one_that_never_existed_is_not_live() {
     assert!(!process_live_since(0, now_secs()));
@@ -122,6 +116,138 @@ fn a_pointer_swaps_reads_back_and_is_removed() {
     assert!(!pointer::remove(&folder, "current"));
 }
 
+#[cfg(unix)]
+#[test]
+fn a_pointer_publish_never_overwrites_an_entry_that_appears_during_staging() {
+    for existing in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path();
+        let handle = ardia_fs::atomic::open_dir_no_follow(folder).unwrap();
+        let entry = folder.join("current");
+        if existing {
+            assert!(pointer::swap(folder, "current", "old"));
+        }
+        let outcome = pointer::replace_at(&handle, "current", b"new", None, || {
+            if existing {
+                std::fs::remove_file(&entry).unwrap();
+            }
+            std::fs::write(&entry, b"other").unwrap();
+        });
+        assert_ne!(outcome, Swapped::Done);
+        assert_eq!(std::fs::read(entry).unwrap(), b"other");
+        assert_eq!(std::fs::read_dir(folder).unwrap().count(), 1);
+    }
+}
+
+#[cfg(windows)]
+#[test]
+fn a_pointer_changes_in_one_step_and_never_leaves_its_name() {
+    use crate::plugins::beneath::{Folder, file_identity};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let folder = Folder::open(&root).unwrap();
+    let identity = || file_identity(&folder.open_regular("current").unwrap()).unwrap();
+    assert!(pointer::swap(&root, "current", "1.0.0-abc"));
+    let first = identity();
+    for version in ["22.100.2000-longer", "3.0.0"] {
+        assert!(pointer::swap(&root, "current", version));
+        assert_eq!(pointer::read(&root, "current").as_deref(), Some(version));
+        assert_eq!(identity(), first, "the file under the name stays the same");
+        let length = std::fs::metadata(root.join("current")).unwrap().len();
+        assert_eq!(length, 256, "the file keeps its length");
+    }
+    let entry = root.join("current");
+    let before = std::fs::read(&entry).unwrap();
+    let changed = platform::rewrite(
+        &folder,
+        "current",
+        b"4.0.0\r\n",
+        |_| Ok(true),
+        || {
+            assert_eq!(std::fs::read(&entry).unwrap(), before);
+            Ok(())
+        },
+    );
+    assert!(changed.unwrap());
+    assert_eq!(std::fs::read(&entry).unwrap(), b"4.0.0\r\n");
+    assert_eq!(folder.all_names().unwrap(), ["current"]);
+}
+
+#[cfg(windows)]
+#[test]
+fn a_reader_never_puts_two_versions_together() {
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    const UPDATES: usize = 4000;
+    const READS: usize = 100;
+    const MOST_UPDATES: usize = 100_000;
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let versions = [("1", 40), ("2", 90), ("3", 64)].map(|(digit, length)| digit.repeat(length));
+    assert!(pointer::swap(&root, "current", &versions[0]));
+    let updating = AtomicBool::new(true);
+    let reads = [(); 4].map(|()| AtomicUsize::new(0));
+    let all_read = || {
+        reads
+            .iter()
+            .all(|reads| reads.load(Ordering::Acquire) >= READS)
+    };
+    let torn = std::thread::scope(|scope| {
+        let readers = reads.each_ref().map(|reads| {
+            let (root, versions, updating) = (&root, &versions, &updating);
+            scope.spawn(move || {
+                let mut torn = Vec::new();
+                while updating.load(Ordering::Acquire) {
+                    let read = pointer::read(root, "current");
+                    reads.fetch_add(1, Ordering::Release);
+                    if !read.as_ref().is_some_and(|read| versions.contains(read)) {
+                        torn.push(read);
+                    }
+                }
+                torn
+            })
+        });
+        let swapped = (1..=MOST_UPDATES)
+            .take_while(|update| *update <= UPDATES || !all_read())
+            .all(|update| pointer::swap(&root, "current", &versions[update % 3]));
+        let read_during_updates = all_read();
+        updating.store(false, Ordering::Release);
+        assert!(swapped);
+        assert!(read_during_updates, "a reader hardly read: {reads:?}");
+        readers.map(|reader| reader.join().unwrap()).concat()
+    });
+    assert!(
+        torn.is_empty(),
+        "{} torn reads, first {:?}",
+        torn.len(),
+        torn[0]
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn a_pointer_that_cant_change_in_one_step_is_still_replaced() {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_DELETE, FILE_SHARE_READ};
+
+    let dir = tempfile::tempdir().unwrap();
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    assert!(pointer::swap(&root, "current", "1.0.0"));
+    let held = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
+        .open(root.join("current"))
+        .unwrap();
+    assert!(pointer::swap(&root, "current", "2.0.0"));
+    drop(held);
+    assert_eq!(pointer::read(&root, "current").as_deref(), Some("2.0.0"));
+    std::fs::hard_link(root.join("current"), root.join("another")).unwrap();
+    assert!(pointer::swap(&root, "current", "3.0.0"));
+    assert_eq!(pointer::read(&root, "current").as_deref(), Some("3.0.0"));
+    assert_eq!(pointer::read(&root, "another").as_deref(), Some("2.0.0"));
+}
+
 #[test]
 fn a_pointer_never_replaces_a_real_folder() {
     let dir = tempfile::tempdir().unwrap();
@@ -130,29 +256,4 @@ fn a_pointer_never_replaces_a_real_folder() {
     assert!(!pointer::swap(&folder, "current", "1.0.0"));
     assert!(folder.join("current").is_dir());
     assert!(!pointer::remove(&folder, "current"));
-}
-
-#[cfg(all(unix, not(target_os = "macos")))]
-#[test]
-fn a_linux_lease_holds_for_any_live_process_whatever_the_clock_did() {
-    assert!(process_live_since(std::process::id(), 0));
-    let live = "42 (my (app) 1) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 25000 0";
-    assert!(platform::live_from_stat(live.as_bytes()));
-    let zombie = "42 (my (app) 1) Z 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 25000 0";
-    assert!(!platform::live_from_stat(zombie.as_bytes()));
-    let dead = "42 (app) X 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 25000 0";
-    assert!(!platform::live_from_stat(dead.as_bytes()));
-    assert_eq!(
-        platform::start_from_stat(live.as_bytes()),
-        Some("25000".to_owned())
-    );
-    assert_eq!(platform::start_from_stat(zombie.as_bytes()), None);
-    assert_eq!(platform::start_from_stat(b"42 (app) S 1 2"), None);
-    assert!(!platform::live_from_stat(b"42 (app"));
-    assert!(platform::live_from_stat(
-        b"42 (\xff\xfe) caf\xc3) S 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 25000 0"
-    ));
-    assert!(!platform::live_from_stat(
-        b"42 (\xff) Z\xfe) Z 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 25000 0"
-    ));
 }

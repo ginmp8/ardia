@@ -66,12 +66,16 @@ fn cycle_window(current: &NSWindow, reverse: bool) -> bool {
     };
     if let Some(last) = others.last() {
         if reverse {
-            last.makeKeyAndOrderFront(None);
+            ardia_engine::macos::platform::show_in_front_with_keyboard(
+                ardia_engine::NativeWindowHandle(std::ptr::from_ref(&*last).cast_mut().cast()),
+            );
             return true;
         }
         current.orderWindow_relativeTo(NSWindowOrderingMode::Below, last.windowNumber());
     }
-    next.makeKeyAndOrderFront(None);
+    ardia_engine::macos::platform::show_in_front_with_keyboard(ardia_engine::NativeWindowHandle(
+        std::ptr::from_ref(&*next).cast_mut().cast(),
+    ));
     true
 }
 
@@ -130,7 +134,7 @@ impl HostedWindowRoutes for GpuiInputRoutes {
     }
 }
 
-pub fn main_window() -> Option<usize> {
+pub fn key_and_main_windows() -> [Option<usize>; 2] {
     use objc2::runtime::AnyObject;
 
     #[link(name = "AppKit", kind = "framework")]
@@ -139,14 +143,15 @@ pub fn main_window() -> Option<usize> {
     }
 
     if unsafe { libc::pthread_main_np() } == 0 {
-        return None;
+        return [None, None];
     }
     let app = unsafe { NSApp };
     if app.is_null() {
-        return None;
+        return [None, None];
     }
-    let window: *mut AnyObject = unsafe { objc2::msg_send![app, mainWindow] };
-    (!window.is_null()).then_some(window as usize)
+    let key: *mut AnyObject = unsafe { objc2::msg_send![app, keyWindow] };
+    let main: *mut AnyObject = unsafe { objc2::msg_send![app, mainWindow] };
+    [key, main].map(|window| (!window.is_null()).then_some(window as usize))
 }
 
 #[cfg(test)]

@@ -1,20 +1,21 @@
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use ardia_state::model::{TabLayout, TabPin};
 use ardia_state::settings::SettingsPatch;
 use ardia_state::windows::WindowKind;
 use ardia_state::{Action, NewTab, TabId};
-use gpui::accesskit::{Action as A11yAction, Role};
+use gpui::accesskit::{Action as A11yAction, Role, TreeUpdate};
 use gpui::{
     AnyWindowHandle, SharedString, TestAppContext, VisualTestContext, WindowHandle, point, px,
 };
 
-use super::support::{AnyWindow, Browser, OpenWindow};
+use super::support::{AnyWindow, Browser, OpenWindow, SteppedClock};
 use crate::mock::MockUiHost;
 use crate::msg::Msg;
 use crate::settings::SettingsWindowView;
 use crate::settings::rows::Pane;
+use crate::sidebar::motion_clock;
 use crate::{UiHost, bind_global_keybindings, open_settings_window};
 
 #[derive(Clone, Debug)]
@@ -22,6 +23,52 @@ pub struct Node {
     pub role: Role,
     pub label: String,
     pub presses: bool,
+    pub disabled: bool,
+    pub adjusts: bool,
+}
+
+pub fn assert_windows_offers_every_press(tree: &TreeUpdate) {
+    let stuck: Vec<_> = tree
+        .nodes
+        .iter()
+        .filter(|(_, node)| node.supports_action(A11yAction::Click) && node.toggled().is_none())
+        .filter(|(_, node)| node.is_selected().is_some())
+        .filter(|(_, node)| {
+            !matches!(
+                node.role(),
+                Role::Tab | Role::ListBoxOption | Role::ListItem | Role::TreeItem
+            )
+        })
+        .map(|(_, node)| (node.role(), node.label()))
+        .collect();
+    assert!(
+        stuck.is_empty(),
+        "Windows offers a press for a selected or unselected control only if it is a tab or list item: {stuck:?}"
+    );
+}
+
+pub fn assert_disabled_controls_offer_nothing(tree: &TreeUpdate) {
+    assert_windows_offers_every_press(tree);
+    let offering: Vec<_> = tree
+        .nodes
+        .iter()
+        .filter(|(_, node)| node.is_disabled())
+        .filter(|(_, node)| {
+            [
+                A11yAction::Click,
+                A11yAction::Increment,
+                A11yAction::Decrement,
+                A11yAction::SetValue,
+            ]
+            .into_iter()
+            .any(|action| node.supports_action(action))
+        })
+        .map(|(_, node)| (node.role(), node.label()))
+        .collect();
+    assert!(
+        offering.is_empty(),
+        "disabled, but still offered to assistive technology: {offering:?}"
+    );
 }
 
 pub fn tree(cx: &mut TestAppContext, window: AnyWindowHandle) -> Vec<Node> {
@@ -32,15 +79,21 @@ pub fn tree(cx: &mut TestAppContext, window: AnyWindowHandle) -> Vec<Node> {
         cx.refresh_windows();
     });
     cx.run_until_parked();
-    window
+    let tree = window
         .with_view(cx, |_, window, _| window.a11y_tree_for_tests())
-        .expect("an accessibility tree once assistive technology is active")
-        .nodes
+        .expect("an accessibility tree once assistive technology is active");
+    assert_disabled_controls_offer_nothing(&tree);
+    tree.nodes
         .iter()
         .map(|(_, data)| Node {
             role: data.role(),
             label: data.label().unwrap_or_default().to_owned(),
             presses: data.supports_action(A11yAction::Click),
+            disabled: data.is_disabled(),
+            adjusts: data.numeric_value().is_some()
+                && data.supports_action(A11yAction::SetValue)
+                && data.supports_action(A11yAction::Increment)
+                && data.supports_action(A11yAction::Decrement),
         })
         .collect()
 }
@@ -63,13 +116,31 @@ pub fn send(browser: &Browser, cx: &mut TestAppContext, msg: Msg) {
 }
 
 pub fn frames(browser: &Browser, cx: &mut TestAppContext, for_ms: u64) {
-    let until = Instant::now() + Duration::from_millis(for_ms);
-    while Instant::now() < until {
-        std::thread::sleep(Duration::from_millis(16));
-        cx.executor().advance_clock(Duration::from_millis(16));
-        browser.update(cx, |_, window, cx| window.simulate_next_frame(cx));
-        browser.visual(cx).run_until_parked();
+    const FRAME_MS: u64 = 16;
+    assert!(
+        motion_clock::stepped(),
+        "hold a SteppedClock across the scene"
+    );
+    let frame = Duration::from_millis(FRAME_MS);
+    for _ in 0..for_ms.div_ceil(FRAME_MS).max(1) {
+        motion_clock::advance(frame);
+        cx.executor().advance_clock(frame);
+        browser.next_frame(cx);
+        cx.run_until_parked();
     }
+}
+
+#[gpui::test]
+fn consecutive_frame_batches_advance_both_clocks_together(cx: &mut TestAppContext) {
+    let _clock = SteppedClock::start();
+    let browser = Browser::open(cx);
+    let start = motion_clock::now();
+    let executor_start = cx.executor().now();
+    frames(&browser, cx, 17);
+    frames(&browser, cx, 16);
+    let elapsed = Duration::from_millis(48);
+    assert_eq!(motion_clock::now(), start + elapsed);
+    assert_eq!(cx.executor().now(), executor_start + elapsed);
 }
 
 pub fn click(cx: &mut TestAppContext, window: AnyWindowHandle, selector: &'static str) {
@@ -83,6 +154,7 @@ pub fn click(cx: &mut TestAppContext, window: AnyWindowHandle, selector: &'stati
 }
 
 pub fn sidebar(cx: &mut TestAppContext) -> Vec<Node> {
+    let _clock = SteppedClock::start();
     let browser = Browser::open(cx);
     let tile = titled(&browser, cx, "https://tile.example", "Tile Page");
     browser.set_pin(cx, &tile, Some(TabPin::TILE));
@@ -355,6 +427,12 @@ pub fn shared_folder(cx: &mut TestAppContext) -> Vec<Node> {
 }
 
 pub fn hover_card(cx: &mut TestAppContext) -> Vec<Node> {
+    let (_clock, browser, _) = open_hover_card(cx);
+    tree(cx, browser.handle.into())
+}
+
+pub fn open_hover_card(cx: &mut TestAppContext) -> (SteppedClock, Browser, TabId) {
+    let clock = SteppedClock::start();
     let browser = Browser::open(cx);
     let sleeper = browser.new_tab(cx, "https://sleep.example/");
     browser.new_tab(cx, "https://awake.example/");
@@ -379,7 +457,7 @@ pub fn hover_card(cx: &mut TestAppContext) -> Vec<Node> {
         }
     }
     frames(&browser, cx, 300);
-    tree(cx, browser.handle.into())
+    (clock, browser, sleeper)
 }
 
 pub fn now_playing(duration: Option<f64>) -> crate::media::session::NowPlaying {
@@ -499,6 +577,7 @@ pub fn report(cx: &mut TestAppContext) -> Vec<Node> {
 }
 
 pub fn icon_picker(cx: &mut TestAppContext) -> Vec<Node> {
+    let _clock = SteppedClock::start();
     let browser = Browser::open(cx);
     let profile = browser
         .state()
@@ -519,6 +598,7 @@ pub fn icon_picker(cx: &mut TestAppContext) -> Vec<Node> {
 }
 
 pub fn ntp_extras(cx: &mut TestAppContext, notes_open: bool) -> Vec<Node> {
+    let _clock = SteppedClock::start();
     let browser = Browser::open_with(cx, |host| {
         host.stage(|staged| {
             staged.ntp_extras = Some(ardia_state::ntp_extras::NtpExtras {
@@ -543,6 +623,7 @@ pub fn ntp_extras(cx: &mut TestAppContext, notes_open: bool) -> Vec<Node> {
 }
 
 pub fn control_pill(cx: &mut TestAppContext) -> Vec<Node> {
+    let _clock = SteppedClock::start();
     let browser = Browser::open_with(cx, |host| {
         host.stage(|staged| {
             staged.program_control = Some(crate::window::page_overlays::ProgramControl {
@@ -557,6 +638,7 @@ pub fn control_pill(cx: &mut TestAppContext) -> Vec<Node> {
 }
 
 pub fn new_tab_notice(cx: &mut TestAppContext) -> Vec<Node> {
+    let _clock = SteppedClock::start();
     let browser = Browser::open(cx);
     let opened = browser
         .host
@@ -577,7 +659,7 @@ pub fn new_tab_notice(cx: &mut TestAppContext) -> Vec<Node> {
         cx,
         Action::PushToast {
             window: browser.window.clone(),
-            toast: crate::popovers::toast::new_tab_toast(&opened, ardia_state::store::now_ms()),
+            toast: crate::popovers::toast::new_tab_toast(&opened, motion_clock::now_ms()),
         },
     );
     frames(&browser, cx, 400);

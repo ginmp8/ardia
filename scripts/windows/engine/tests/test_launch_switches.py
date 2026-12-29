@@ -11,7 +11,7 @@ WIN = ROOT / 'src/ardia/win'
 
 FIXTURE = r"""
 #include <cassert>
-#include <initializer_list>
+#include <iostream>
 #include <map>
 #include <string>
 #include <string_view>
@@ -45,6 +45,12 @@ class CommandLine {
     argv_.push_back(std::move(argument));
   }
 
+  void AppendSwitch(std::string_view name) { AppendSwitchASCII(name, ""); }
+
+  void AppendSwitchNative(std::string_view name, const std::wstring& value) {
+    AppendSwitchASCII(name, std::string(value.begin(), value.end()));
+  }
+
   void RemoveSwitch(std::string_view name) {
     switches_.erase(std::string(name));
     const std::string bare = "--" + std::string(name);
@@ -57,7 +63,13 @@ class CommandLine {
     }
   }
 
-  const std::vector<std::string>& argv() const { return argv_; }
+  std::vector<std::wstring> GetArgs() const { return {}; }
+
+  std::vector<std::wstring> argv() const {
+    std::vector<std::wstring> args;
+    for (const auto& arg : argv_) args.emplace_back(arg.begin(), arg.end());
+    return args;
+  }
 
   size_t SwitchCount(std::string_view name) const {
     const std::string bare = "--" + std::string(name);
@@ -70,7 +82,7 @@ class CommandLine {
     return count;
   }
 
-  void InitFromArguments(std::initializer_list<std::string_view> args) {
+  void InitFromArguments(const std::vector<std::string_view>& args) {
     switches_.clear();
     argv_ = {"ardia.exe"};
     for (auto arg : args) {
@@ -245,6 +257,41 @@ int main() {
                              ardia_win::launch_features::kFrozenTabMemoryPoll);
   assert(command_line.GetSwitchValueASCII(switches::kDisableFeatures) ==
          "MemoryMeasurementInFreezingPolicy");
+
+  command_line.InitFromArguments({});
+  AddFeatures(&command_line, switches::kEnableFeatures, "WebContentsDiscard");
+  AddDefaultEnabledFeatures(&command_line,
+                            ardia_win::launch_features::kCanvas2dDeferredFlush);
+  AddDefaultEnabledFeatures(&command_line,
+                            ardia_win::launch_features::kCanvas2dDeferredFlush);
+  assert(command_line.GetSwitchValueASCII(switches::kEnableFeatures) ==
+         "WebContentsDiscard,Canvas2dDeferredFlush");
+  assert(command_line.SwitchCount(switches::kEnableFeatures) == 1);
+
+  for (const std::string_view disable_arg : {
+           std::string_view("--disable-features=Canvas2dDeferredFlush"),
+           std::string_view("--disable-features=Example,Canvas2dDeferredFlush<Trial"),
+       }) {
+    command_line.InitFromArguments({"--enable-features=Example", disable_arg});
+    AddDefaultEnabledFeatures(&command_line,
+                              ardia_win::launch_features::kCanvas2dDeferredFlush);
+    assert(command_line.GetSwitchValueASCII(switches::kEnableFeatures) == "Example");
+    assert(command_line.SwitchCount(switches::kEnableFeatures) == 1);
+    assert(command_line.GetSwitchValueASCII(switches::kDisableFeatures)
+               .find("Canvas2dDeferredFlush") != std::string::npos);
+    assert(command_line.SwitchCount(switches::kDisableFeatures) == 1);
+  }
+
+  command_line.InitFromArguments({
+      "--disable-features=Canvas2dDeferredFlush",
+      "--disable-features=Example",
+  });
+  AddDefaultEnabledFeatures(&command_line,
+                            ardia_win::launch_features::kCanvas2dDeferredFlush);
+  assert(!command_line.HasSwitch(switches::kEnableFeatures));
+  assert(command_line.GetSwitchValueASCII(switches::kDisableFeatures) ==
+         "Canvas2dDeferredFlush,Example");
+  assert(command_line.SwitchCount(switches::kDisableFeatures) == 1);
 }
 """
 
@@ -254,7 +301,68 @@ def function(source, signature):
     return source[start:source.index('\n}', start) + 2]
 
 
+def launch_helpers(main):
+    constant = re.search(r'^constexpr char kProfileDiskCacheBytes\[\]\s*=\s*"[^"]+";$', main, re.M)
+    if not constant:
+        raise AssertionError('main.cc defines kProfileDiskCacheBytes')
+    return '\n'.join([constant.group(0), function(main, 'void AddFeatures('),
+                      function(main, 'void AddDefaultDisabledFeatures('),
+                      function(main, 'void AddDefaultEnabledFeatures('),
+                      function(main, 'void AddDiskCacheSizeSwitch(')])
+
+
+def required_compiler(test):
+    compiler = shutil.which('clang++') or shutil.which('c++')
+    if compiler is None:
+        if 'CI' in os.environ:
+            test.fail('a C++ compiler is required for the launch switches fixture in CI')
+        test.skipTest('requires clang++ or c++')
+    return compiler
+
+
+def build_memory_fixture(directory):
+    main = (WIN / 'main.cc').read_text()
+    desktop = ROOT.parents[2] / 'engine/ardiacore-desktop/src'
+    cpp = directory / 'windows.cc'
+    binary = directory / 'windows'
+    parts = [line for line in main.splitlines() if line.endswith(('/ac_desktop_launch_policy.h"', '/ac_desktop_memory_policy.h"'))]
+    parts.extend([FIXTURE, launch_helpers(main)])
+    for signature, end in [('AddLaunchSwitches', 'std::wstring data_dir'),
+                           ('BeforeWebUIChromeMain', 'if (IsBackgroundLaunch())')]:
+        startup = function(main, f'void {signature}(')
+        switches = startup[re.search(r'Add(?:DefaultDisabled)?Features\(', startup).start():startup.index(end)]
+        parts.append(f'void {signature}(base::CommandLine* command_line) {{ {switches} }}')
+    parts.append(r"""
+}
+int main(int argc, char** argv) {
+  base::CommandLine command;
+  command.InitFromArguments(std::vector<std::string_view>(argv + 2, argv + argc));
+  if (std::string_view(argv[1]) == "WebUI") ardia_win::BeforeWebUIChromeMain(&command);
+  else ardia_win::AddLaunchSwitches(&command);
+  for (const auto& arg : command.argv()) std::wcout << arg << '\n';
+}
+""")
+    cpp.write_text('\n'.join(parts))
+    subprocess.run([shutil.which('clang++') or 'c++', '-std=c++20', '-Wall', '-Wextra', '-Werror',
+                    '-I', ROOT / 'src', '-I', desktop, cpp, '-o', binary], check=True)
+    return binary
+
+
 class LaunchSwitches(unittest.TestCase):
+    def test_neither_windows_launch_pauses_a_page_based_on_window_rectangles(self):
+        required_compiler(self)
+        feature = 'CalculateNativeWinOcclusion'
+        with tempfile.TemporaryDirectory(prefix='ardia-windows-occlusion-') as directory:
+            binary = build_memory_fixture(Path(directory))
+            for mode in ('Hosted', 'WebUI'):
+                for args in ([], [f'--enable-features={feature}'],
+                             ['--disable-features=Other', f'--disable-features={feature}']):
+                    with self.subTest(mode=mode, args=args):
+                        switches = subprocess.check_output([binary, mode, *args], text=True).splitlines()
+                        disabled = [f for s in switches if s.startswith('--disable-features=')
+                                    for f in s.split('=', 1)[1].split(',')]
+                        self.assertEqual(disabled.count(feature), 1)
+
     def test_both_windows_launch_paths_apply_disk_cache_size_cap_and_disable_frozen_memory_poll(self):
         main = (WIN / 'main.cc').read_text()
         for signature in ('void AddLaunchSwitches(', 'void BeforeWebUIChromeMain('):
@@ -264,24 +372,50 @@ class LaunchSwitches(unittest.TestCase):
                 startup,
                 r'AddDefaultDisabledFeatures\(\s*command_line,\s*ardia_win::launch_features::kFrozenTabMemoryPoll\)',
             )
+            self.assertRegex(
+                startup,
+                r'AddDefaultEnabledFeatures\(\s*command_line,\s*ardia_win::launch_features::kCanvas2dDeferredFlush\)',
+            )
+
+    def test_both_windows_launch_paths_turn_off_approval_debugging_unless_asked_for(self):
+        required_compiler(self)
+        feature = 'DevToolsAcceptDebuggingConnections'
+        with tempfile.TemporaryDirectory(prefix='ardia-windows-launch-switches-') as directory:
+            binary = build_memory_fixture(Path(directory))
+            for mode in ('Hosted', 'WebUI'):
+                for args, disabled in [([], 1), ([f'--enable-features={feature}'], 0)]:
+                    with self.subTest(mode=mode, args=args):
+                        switches = subprocess.check_output([binary, mode, *args], text=True).splitlines()
+                        lists = {name: [f for s in switches if s.startswith(f'--{name}-features=')
+                                        for f in s.split('=', 1)[1].split(',')] for name in ('enable', 'disable')}
+                        self.assertEqual(lists['disable'].count(feature), disabled)
+                        self.assertEqual(lists['enable'].count(feature), 1 - disabled)
+
+    def test_the_app_starts_in_its_own_profile_unless_told_otherwise(self):
+        startup = function((WIN / 'main.cc').read_text(), 'void AddLaunchSwitches(')
+        self.assertIn('''  if (!command_line->HasSwitch(switches::kProfileDirectory)) {
+    command_line->AppendSwitchASCII(switches::kProfileDirectory, "Default");
+  }''', startup)
+
+    def test_a_relaunch_tells_the_app_about_incognito_and_new_window(self):
+        relaunched = function((WIN / 'main.cc').read_text(), 'bool Relaunched(')
+        self.assertIn('payload.Set("private", command_line.HasSwitch("incognito"));', relaunched)
+        self.assertIn('payload.Set("newWindow", command_line.HasSwitch("new-window"));', relaunched)
+        self.assertLess(relaunched.index('payload.Set("newWindow"'), relaunched.index('Emit("relaunch", std::move(payload));'))
+
+    def test_a_relaunch_hands_the_app_the_links_only_it_can_open(self):
+        relaunched = function((WIN / 'main.cc').read_text(), 'bool Relaunched(')
+        self.assertEqual(relaunched.count('arguments.push_back('), 1)
+        self.assertEqual(relaunched.count('read_as.push_back('), 1)
+        self.assertNotIn('continue;', relaunched)
+        self.assertRegex(relaunched, r'for \(const std::string& link :\s+ardia::desktop_launch_links::InLaunchOrder\(arguments, read_as\)\) \{\s+urls\.Append\(link\);')
+        self.assertEqual(relaunched.count('urls.Append('), 1)
 
     def test_disk_cache_size_and_feature_switches_preserve_explicit_overrides(self):
-        compiler = shutil.which('clang++') or shutil.which('c++')
-        if compiler is None:
-            if 'CI' in os.environ:
-                self.fail('a C++ compiler is required for the launch switches fixture in CI')
-            self.skipTest('requires clang++ or c++')
+        compiler = required_compiler(self)
 
         main = (WIN / 'main.cc').read_text()
-        constant = re.search(r'^constexpr char kProfileDiskCacheBytes\[\]\s*=\s*"[^"]+";$', main, re.M)
-        self.assertIsNotNone(constant, 'main.cc defines kProfileDiskCacheBytes')
-        extracted = '\n'.join([
-            constant.group(0),
-            function(main, 'void AddFeatures('),
-            function(main, 'void AddDefaultDisabledFeatures('),
-            function(main, 'bool BrowserProcess('),
-            function(main, 'void AddDiskCacheSizeSwitch('),
-        ])
+        extracted = launch_helpers(main) + '\n' + function(main, 'bool BrowserProcess(')
 
         with tempfile.TemporaryDirectory(prefix='ardia-windows-launch-switches-') as directory:
             cpp = Path(directory) / 'fixture.cc'

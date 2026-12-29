@@ -1,4 +1,5 @@
 #if os(iOS)
+  import ArdiaDesign
   import SwiftUI
   import WidgetKit
 
@@ -28,13 +29,13 @@
           Spacer(minLength: 0)
           if size != .small {
             Text("Ardia")
-              .font(.system(.subheadline, design: .rounded, weight: .bold))
+              .textRole(.supporting).fontDesign(.rounded).bold()
               .foregroundStyle(ink)
               .widgetAccentable()
           }
         }
-        Spacer(minLength: 8)
-        HStack(spacing: 8) {
+        Spacer(minLength: Spacing.tight)
+        HStack(spacing: Spacing.tight) {
           if let search = SystemLink.search(query: nil).url(signedWith: key) {
             Link(destination: search) { searchCapsule }
           }
@@ -42,7 +43,7 @@
             Link(destination: voice) { roundButton(symbol: "mic.fill", label: "Voice Search") }
           }
           if size != .small, let incognito = SystemLink.incognito.url(signedWith: key) {
-            Link(destination: incognito) { roundButton(symbol: "eyes", label: "New Incognito Tab") }
+            Link(destination: incognito) { roundButton(symbol: ArdiaSymbol.eyes, label: "New Incognito Tab") }
           }
         }
       }
@@ -53,16 +54,17 @@
     private var searchCapsule: some View {
       HStack(spacing: 6) {
         Image(systemName: "magnifyingglass")
-          .font(.system(size: 15, weight: .bold))
+          .textRole(.supporting).bold()
         Text(size == .small ? "Search" : "Search or Enter Address")
-          .font(.system(size: 15, weight: .semibold))
+          .textRole(.supporting).fontWeight(.semibold)
           .lineLimit(1)
           .minimumScaleFactor(0.8)
         Spacer(minLength: 0)
       }
+      .dynamicTypeSize(.large)
       .foregroundStyle(ink)
       .padding(.horizontal, 14)
-      .frame(height: 44)
+      .frame(height: HitTarget.minimum)
       .frame(maxWidth: .infinity)
       .background(capsuleFill, in: ContainerRelativeShape())
       .overlay { stroke }
@@ -72,10 +74,11 @@
     }
 
     private func roundButton(symbol: String, label: LocalizedStringResource) -> some View {
-      Image(systemName: symbol)
-        .font(.system(size: 17, weight: .semibold))
+      Image(symbol: symbol)
+        .textRole(.label)
+        .dynamicTypeSize(.large)
         .foregroundStyle(ink)
-        .frame(width: 44, height: 44)
+        .frame(width: HitTarget.minimum, height: HitTarget.minimum)
         .background(capsuleFill, in: ContainerRelativeShape())
         .overlay { stroke }
         .widgetAccentable()

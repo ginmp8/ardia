@@ -1,7 +1,11 @@
 use crate::primitives::controls::flow_buttons;
+use crate::primitives::tokens::typography::TextRole;
+mod imported;
 mod picker;
 mod transfer;
 
+use imported::card_words;
+pub use imported::{Imported, import_id, imported};
 pub use picker::list_height;
 use picker::{mark_frame, pick_position};
 
@@ -10,8 +14,8 @@ use std::time::{Duration, Instant};
 
 use ardia_theme::tokens::{radius, space};
 use gpui::{
-    AnyElement, Context, FontWeight, Image, ImageFormat, IntoElement, ParentElement, SharedString,
-    Styled, div, img, prelude::*,
+    AnyElement, Context, Image, ImageFormat, IntoElement, ParentElement, SharedString, Styled, div,
+    img, prelude::*,
 };
 
 use super::OnboardingWindowView;
@@ -21,11 +25,12 @@ use crate::icon_picker::symbols::{SymbolWeight, symbol};
 use crate::scale::px;
 use crate::sidebar::motion_clock;
 use crate::window::motion::{Curve, Motion};
+use ardia_theme::motion::duration;
 
-pub const LAYOUT_SHIFT: Duration = Duration::from_millis(300);
-pub const SWAP_IN: Duration = Duration::from_millis(300);
-pub const SWAP_OUT: Duration = Duration::from_millis(150);
-pub const IMPORT_FLOW_MS: f32 = 2400.0;
+pub const LAYOUT_SHIFT: Duration = duration::SLOWER;
+pub const SWAP_IN: Duration = duration::SLOWER;
+pub const SWAP_OUT: Duration = duration::BASE;
+pub const IMPORT_FLOW_PERIOD_MS: f32 = 2400.0;
 
 pub const FLOW_ICON: f32 = 88.0;
 pub const FLOW_PATH: f32 = 196.0;
@@ -181,6 +186,12 @@ pub struct SourceTile {
     pub import_id: Option<&'static str>,
 }
 
+impl SourceTile {
+    pub fn id(&self) -> &'static str {
+        self.import_id.unwrap_or(self.source.key())
+    }
+}
+
 #[cfg(test)]
 pub(crate) fn found_by_app() -> Vec<(Source, &'static str, &'static str)> {
     GROUPS
@@ -207,14 +218,6 @@ pub fn source_tiles(exists: impl Fn(&str) -> bool, detected: &[String]) -> Vec<S
         exists,
         detected,
     )
-}
-
-pub fn found_label() -> &'static str {
-    found_label_on(crate::platform_copy::PLATFORM)
-}
-
-pub fn found_label_on(platform: crate::platform_copy::Platform) -> &'static str {
-    crate::platform_copy::found_on_this_computer(platform)
 }
 
 pub fn source_tiles_on(
@@ -481,8 +484,7 @@ pub enum Caption {
     Import {
         busy: bool,
         name: String,
-        done: bool,
-        from: String,
+        imported: Option<Imported>,
     },
 }
 
@@ -545,7 +547,6 @@ pub struct SourceLayout {
     pub stage: f32,
     pub top: f32,
     pub ardia_y: f32,
-    pub rest_caption_top: f32,
 }
 
 pub fn source_layout(
@@ -586,7 +587,6 @@ pub fn source_layout(
         stage,
         top,
         ardia_y,
-        rest_caption_top: (stage - chosen(Shape::Idle)) / 2.0 + CAPTION_TOP,
     }
 }
 
@@ -671,15 +671,17 @@ impl OnboardingWindowView {
             style,
         ));
         let fill = match theme {
-            ardia_theme::IconTheme::Blur { mean, .. } => look
-                .fill
-                .blend(crate::primitives::theme_bridge::hsla(mean).opacity(0.22)),
+            ardia_theme::IconTheme::Blur { mean, .. } => look.fill.blend(
+                crate::primitives::theme_bridge::hsla(mean)
+                    .opacity(ardia_theme::tokens::opacity::TINT_BLEND),
+            ),
             _ => look.fill,
         };
         Some(parts::TileRing {
             ring: look.ring.map(|(color, width)| match theme {
                 ardia_theme::IconTheme::Blur { mean, .. } => (
-                    crate::primitives::theme_bridge::hsla(mean).opacity(0.85),
+                    crate::primitives::theme_bridge::hsla(mean)
+                        .opacity(ardia_theme::tokens::opacity::NEAR_OPAQUE),
                     width,
                 ),
                 _ => (color, width),
@@ -728,17 +730,13 @@ impl OnboardingWindowView {
             .and_then(|s| self.tiles.iter().find(|t| t.source == s).cloned());
         let fresh = source == Some(Source::Fresh);
         let found = found_tiles(&self.tiles);
-        let can_import = tile.as_ref().is_some_and(|t| t.found);
-        let progress = self.this_import();
-        let finished = progress.as_ref().is_some_and(|p| p.finished);
-        let failed = progress.as_ref().is_some_and(|p| {
-            p.finished && (p.error.is_some() || !crate::import::failures(p).is_empty())
+        let imported = tile.as_ref().and_then(|t| imported(&self.import_from(t)?));
+        let done = imported.is_some();
+        let busy = tile.as_ref().is_some_and(|t| match self.started_import() {
+            Some(run) => !run.finished && t.came_from(&run),
+            None => !done && self.importing == Some(t.source),
         });
-        let succeeded = finished && !failed;
-        let running = tile
-            .as_ref()
-            .is_some_and(|t| can_import && self.importing == Some(t.source) && !failed);
-        let done = running && succeeded;
+        let can_import = done || busy || tile.as_ref().is_some_and(|t| t.found);
         let list_shown = tile.is_none() && !fresh && !found.is_empty();
         let preset = tile
             .as_ref()
@@ -748,13 +746,9 @@ impl OnboardingWindowView {
         let tag = format!("Starts out {}-style", preset.name());
         let caption = match (&tile, fresh) {
             (Some(t), _) if can_import => Some(Caption::Import {
-                busy: running,
+                busy,
                 name: t.name.clone(),
-                done,
-                from: progress
-                    .as_ref()
-                    .filter(|_| done)
-                    .map_or_else(|| t.name.clone(), |p| p.source.clone()),
+                imported,
             }),
             (Some(_), _) | (None, true) => Some(Caption::Tag(tag)),
             _ => None,
@@ -809,29 +803,21 @@ impl OnboardingWindowView {
         if let Some(Caption::Import {
             busy,
             name,
-            done,
-            from,
+            imported,
         }) = &caption
         {
-            let title = if *done {
-                format!("Imported from {from}")
-            } else if *busy {
-                format!("Importing from {name}…")
-            } else {
-                format!("Bring your stuff from {name}")
-            };
-            motion
-                .titles
-                .show(Some((title.clone(), (title, *done))), now);
-            let text = if *busy {
-                "It runs in its own window. Carry on here."
-            } else {
-                "Bookmarks, history, passwords and tabs."
-            };
-            motion.texts.show(Some((text.into(), text.into())), now);
+            let [title, text, button] = card_words(*busy, name, imported.as_ref());
+            motion.titles.show(
+                Some((
+                    title.clone(),
+                    (title, imported.as_ref().is_some_and(|card| !card.partly)),
+                )),
+                now,
+            );
+            motion.texts.show(Some((text.clone(), text)), now);
             motion
                 .buttons
-                .show((!busy).then(|| (name.clone(), name.clone())), now);
+                .show((!busy).then(|| (button.clone(), button)), now);
         }
         let mut moving = motion.marks.settle(now)
             | motion.captions.settle(now)
@@ -847,10 +833,8 @@ impl OnboardingWindowView {
         ] {
             moving |= m.running(now);
         }
-        let flow_t = motion
-            .flow_started
-            .map(|at| (now.duration_since(at).as_secs_f32() * 1000.0 / IMPORT_FLOW_MS).fract());
-        if moving || flow_t.is_some() {
+        let flow_started = motion.flow_started;
+        if moving {
             window.request_animation_frame();
         }
         let row_y = motion.row_y.value(now);
@@ -891,11 +875,11 @@ impl OnboardingWindowView {
             .iter()
             .map(|l| (l.item.clone(), l.opacity.value(now)))
             .collect();
-        let texts: Vec<(String, f32)> = motion
+        let texts: Vec<(String, f32, bool)> = motion
             .texts
             .layers
             .iter()
-            .map(|l| (l.item.clone(), l.opacity.value(now)))
+            .map(|l| (l.item.clone(), l.opacity.value(now), done && l.live))
             .collect();
         let buttons: Vec<(String, f32, bool)> = motion
             .buttons
@@ -926,10 +910,9 @@ impl OnboardingWindowView {
                             self.browser_mark(Some(t), PICK_MARK, &ink)
                         })
                         .child(
-                            div()
+                            TextRole::Caption
+                                .apply(div())
                                 .whitespace_nowrap()
-                                .text_size(px(crate::primitives::tokens::type_size::caption()))
-                                .line_height(px(crate::primitives::tokens::line_height::caption()))
                                 .text_color(ink.subtitle)
                                 .child(SharedString::from(t.name.clone())),
                         )
@@ -967,12 +950,14 @@ impl OnboardingWindowView {
                 .into_any_element()
         });
         let glyph_flow = transfer::path(
-            self.host.as_ref(),
-            &ink,
+            transfer::Flow {
+                host: Arc::clone(&self.host),
+                ink,
+                opacity: path_opacity * reveal,
+                started: flow_started,
+                fade: flow_fade,
+            },
             destination_y,
-            path_opacity * reveal,
-            flow_t,
-            flow_fade,
         );
         let ardia = div()
             .absolute()
@@ -998,9 +983,8 @@ impl OnboardingWindowView {
                                 .items_center()
                                 .gap(px(space::S))
                                 .child(
-                                    div()
-                                        .text_size(px(crate::primitives::tokens::type_size::body()))
-                                        .font_weight(FontWeight::MEDIUM)
+                                    TextRole::BodyEmphasis
+                                        .apply(div())
                                         .text_color(ink.title)
                                         .child(SharedString::from(title.clone())),
                                 )
@@ -1009,23 +993,19 @@ impl OnboardingWindowView {
                                 })
                                 .into_any_element()
                         });
-                        let texts = texts.iter().map(|(text, o)| {
-                            div()
-                                .absolute()
-                                .top_0()
-                                .left_0()
-                                .right_0()
+                        let texts = texts.iter().map(|(text, o, in_flow)| {
+                            TextRole::Supporting
+                                .apply(div())
+                                .when(!in_flow, |this| this.absolute().top_0().left_0().right_0())
                                 .opacity(*o)
-                                .text_size(px(crate::primitives::tokens::type_size::small()))
-                                .line_height(px(crate::primitives::tokens::line_height::small()))
                                 .text_center()
                                 .text_color(ink.row_subtitle)
                                 .child(SharedString::from(text.clone()))
                                 .into_any_element()
                         });
                         let has_button = buttons.iter().any(|(_, _, live)| *live);
-                        let buttons_el = buttons.iter().map(|(name, opacity, button_live)| {
-                            let title = SharedString::from(format!("Import from {name}"));
+                        let buttons_el = buttons.iter().map(|(title, opacity, button_live)| {
+                            let title = SharedString::from(title.clone());
                             let button = if live
                                 && *button_live
                                 && interactive
@@ -1068,7 +1048,9 @@ impl OnboardingWindowView {
                                     .flex_col()
                                     .gap(px(space::XS))
                                     .child(div().relative().w_full().h(px(16.)).children(titles))
-                                    .child(div().relative().w_full().h(px(15.)).children(texts)),
+                                    .child(
+                                        div().relative().w_full().min_h(px(15.)).children(texts),
+                                    ),
                             )
                             .child(
                                 div()
@@ -1114,6 +1096,109 @@ impl OnboardingWindowView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl SourceMotion {
+        pub(crate) fn shown(&self) -> [String; 3] {
+            [&self.titles.key, &self.texts.key, &self.buttons.key]
+                .map(|key| key.clone().unwrap_or_default())
+        }
+    }
+
+    #[gpui::test]
+    fn the_import_flow_runs_alone_and_holds_through_gestures(cx: &mut gpui::TestAppContext) {
+        let host: Arc<dyn crate::host::UiHost> = crate::mock::MockUiHost::fresh();
+        let started = std::cell::OnceCell::new();
+        crate::tests::ambient_frames::an_isolated_loop_moves_alone_and_holds_through_gestures(
+            cx,
+            "transfer.rs",
+            move |_, _| {
+                transfer::path(
+                    transfer::Flow {
+                        host: Arc::clone(&host),
+                        ink: Ink::of(&crate::tests::ambient_frames::look()),
+                        opacity: 1.0,
+                        started: Some(*started.get_or_init(motion_clock::now)),
+                        fade: 1.0,
+                    },
+                    0.0,
+                )
+                .into_any_element()
+            },
+        );
+    }
+
+    #[gpui::test]
+    fn a_finished_import_says_whether_it_is_complete_and_keeps_saying_it(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::host_data::{ImportBrowser, ImportProgress, ImportStage, StageState};
+        use crate::import::ImportWindowOpen;
+        use crate::onboarding::flow::QuestionId;
+        use crate::tests::a11y_scenes_onboarding::{onboarding_window, show_question};
+        use crate::tests::support::OpenWindow as _;
+
+        const FAILED: StageState = StageState::Failed(String::new());
+        const FULL: [&str; 2] = [
+            "Imported from Google Chrome",
+            "You can import again at any time.",
+        ];
+        const PARTLY: [&str; 2] = [
+            "Import from Google Chrome incomplete",
+            "Some of your data didn't come over. You can import again at any time.",
+        ];
+        let (host, handle) = onboarding_window(cx);
+        host.set_import_progress(None);
+        host.set_import_browsers(Some(vec![ImportBrowser {
+            id: "chrome".to_owned(),
+            ..Default::default()
+        }]));
+        show_question(cx, handle, QuestionId::Source);
+        for (run, bookmarks, history, passwords, [title, text]) in [
+            (1, 16, 80, StageState::Done, FULL),
+            (2, 16, 0, FAILED, PARTLY),
+            (3, 0, 0, StageState::Done, FULL),
+            (4, 0, 0, FAILED, PARTLY),
+        ] {
+            handle.with_view(cx, |view, _, cx| {
+                view.tiles = source_tiles_on(false, |_| false, &["chrome".to_owned()]);
+                view.flow.follow_tile(Some(Source::Chrome));
+                view.open_import(Source::Chrome, cx);
+            });
+            let mut progress = ImportProgress::new(
+                run,
+                "Google Chrome",
+                [
+                    ("bookmarks", bookmarks),
+                    ("history", history),
+                    ("passwords", 0),
+                ]
+                .into_iter()
+                .map(|(key, done)| {
+                    let mut stage = ImportStage::new(key, key);
+                    stage.done = done;
+                    stage.state = StageState::Done;
+                    stage
+                })
+                .collect(),
+            );
+            progress.source_id = "chrome".to_owned();
+            progress.stages[2].state = passwords;
+            progress.finished = true;
+            host.set_import_progress(Some(progress));
+            for closed in [false, true] {
+                cx.update(|cx| cx.set_global(ImportWindowOpen(!closed)));
+                cx.run_until_parked();
+                handle.with_view(cx, |_, window, _| window.refresh());
+                cx.run_until_parked();
+                handle.with_view(cx, |view, _, _| {
+                    let motion = &view.source_motion;
+                    assert_eq!(motion.titles.key.as_deref(), Some(title));
+                    assert_eq!(motion.texts.key.as_deref(), Some(text));
+                    assert_eq!(motion.buttons.key.as_deref(), Some("Import Again"));
+                });
+            }
+        }
+    }
 
     #[test]
     fn import_icons_use_the_matching_browser_when_no_app_is_installed() {

@@ -1,13 +1,24 @@
 use std::collections::{HashSet, VecDeque};
 
-use ardia_import_readers::{beneath::Folder, opened_file};
+use ardia_fs::{beneath::Folder, opened_file};
 use objc2::Message as _;
+use objc2_foundation::{NSHTTPURLResponse, NSURLResponse};
 use std::path::PathBuf;
-use std::sync::{Mutex as SafetyMutex, OnceLock as SafetyOnce};
+use std::sync::{Arc, Mutex as SafetyMutex, OnceLock as SafetyOnce};
+
+#[path = "page_safety/examined.rs"]
+mod examined;
+#[path = "page_safety/private_lists.rs"]
+mod private_lists;
+#[path = "page_safety/saved_lists.rs"]
+mod saved_lists;
 
 use crate::page_events::PageEvent;
 use crate::page_text::{self as text, Interstitial};
 use crate::{certs, downloads};
+use saved_lists::{
+    HistorySave, SavedList, Unwritten, history_generation, history_marker, saved_history,
+};
 
 type Answered = Box<dyn FnOnce(isize, Option<String>)>;
 type Cancelled = Box<dyn FnOnce()>;
@@ -313,9 +324,9 @@ struct Safety {
     popups: Vec<HeldBlocked>,
     last_popup: u64,
     pending_hsts: Option<(String, String)>,
-    history_generation: u64,
+    history_generation: Option<u64>,
     strict_url: Option<String>,
-    strict_loading: bool,
+    pending_block_pages: PendingBlockPages<Retained<WKNavigation>>,
 }
 
 type ExternalGrant = (String, String, String);
@@ -541,22 +552,22 @@ fn answer_parked_challenges() {
     }
 }
 
-fn check_challenge_off_main(
+fn check_challenge_off_main<T: Send + 'static>(
     answer: ChallengeAnswer,
     trust: HeldTrust,
-    evaluate: impl FnOnce(&HeldTrust) -> Vec<String> + Send + 'static,
-    allows: impl FnOnce(&[String]) -> bool + Send + 'static,
+    examine: impl FnOnce(&HeldTrust) -> T + Send + 'static,
+    allows: impl FnOnce(&T) -> bool + Send + 'static,
     spawn: impl FnOnce(MainJob) -> std::io::Result<()>,
     post: impl FnOnce(MainJob) + Send + 'static,
 ) {
     let id = park_challenge(answer);
     let work: MainJob = Box::new(move || {
-        let errors = evaluate(&trust);
+        let examined = examine(&trust);
         post(Box::new(move || {
             let Some(answer) = take_challenge(id) else {
                 return;
             };
-            if allows(&errors) {
+            if allows(&examined) {
                 answer.give(Some(trust));
             } else {
                 answer.give(None);
@@ -1280,31 +1291,6 @@ fn app_for(url: &NSURL) -> Option<(String, String)> {
     }
 }
 
-fn icon_data_url(app_path: &str) -> Option<String> {
-    unsafe {
-        let workspace: Retained<AnyObject> = msg_send![objc2::class!(NSWorkspace), sharedWorkspace];
-        let icon: Retained<AnyObject> = msg_send![&*workspace, iconForFile: &*ns(app_path)];
-        let _: () = msg_send![&*icon, setSize: NSSize::new(64.0, 64.0)];
-        let tiff: Option<Retained<AnyObject>> = msg_send![&*icon, TIFFRepresentation];
-        let rep: Option<Retained<AnyObject>> =
-            msg_send![objc2::class!(NSBitmapImageRep), imageRepWithData: &*tiff?];
-        let empty: Retained<AnyObject> = msg_send![objc2::class!(NSDictionary), dictionary];
-        let png: Option<Retained<AnyObject>> =
-            msg_send![&*rep?, representationUsingType: 4usize, properties: &*empty];
-        let png = png?;
-        let bytes: *const c_void = msg_send![&*png, bytes];
-        let bytes = bytes.cast::<u8>();
-        let length: usize = msg_send![&*png, length];
-        if bytes.is_null() {
-            return None;
-        }
-        use base64::Engine as _;
-        let encoded = base64::engine::general_purpose::STANDARD
-            .encode(std::slice::from_raw_parts(bytes, length));
-        Some(format!("data:image/png;base64,{encoded}"))
-    }
-}
-
 fn open_external(url: &str, from: Option<TabId>) {
     if background() {
         log::info!("[webkit] external URL (background mode, not opened)");
@@ -1369,7 +1355,6 @@ fn external_request(delegate: &PageDelegate, url: &NSURL, text_url: &str, origin
             },
         );
     }
-    let icon = app.as_ref().and_then(|(_, path)| icon_data_url(path));
     let request = text::external_app_request(&text::ExternalApp {
         id: &id,
         url: text_url,
@@ -1377,7 +1362,6 @@ fn external_request(delegate: &PageDelegate, url: &NSURL, text_url: &str, origin
         origin: origin.as_deref(),
         app: app.as_ref().map(|(n, _)| n.as_str()),
         app_path: app.as_ref().map(|(_, p)| p.as_str()),
-        icon: icon.as_deref(),
         rememberable: rememberable.is_some(),
     });
     delegate.emit(WebKitEvent::Page(PageEvent::ExternalApp(request)));
@@ -1537,7 +1521,7 @@ fn show_error_page(
     domain: &str,
     code: i64,
     failing: &str,
-) {
+) -> Option<Retained<WKNavigation>> {
     let host = url::Url::parse(failing)
         .ok()
         .and_then(|u| u.host_str().map(str::to_owned))
@@ -1558,10 +1542,10 @@ fn show_error_page(
         s.error_title = page.title.clone();
     });
     let base = NSURL::URLWithString(&ns(failing));
-    unsafe {
-        let _: Option<Retained<AnyObject>> =
-            msg_send![web, loadHTMLString: &*ns(&page.html), baseURL: base.as_deref()];
-    }
+    let shown: Option<Retained<WKNavigation>> =
+        unsafe { msg_send![web, loadHTMLString: &*ns(&page.html), baseURL: base.as_deref()] };
+    note_sent(delegate, shown.clone());
+    shown
 }
 
 fn error_parts(error: &NSError) -> (String, i64, Option<String>) {
@@ -1597,7 +1581,7 @@ fn load_failed(delegate: &PageDelegate, web: &WKWebView, error: &NSError, commit
     let (domain, code, failing) = error_parts(error);
     let failing = failing.unwrap_or_else(|| current_url(web));
     if text::is_cancelled(&domain, code) || committed || failing.is_empty() {
-        if !unsafe { web.isLoading() } {
+        if !still_loading(web) {
             reveal_initial_page(web);
         }
         delegate.queue_navigation();
@@ -1743,10 +1727,9 @@ fn present_interstitial(
         s.showing_error = true;
     });
     let base = NSURL::URLWithString(&ns(url));
-    unsafe {
-        let _: Option<Retained<AnyObject>> =
-            msg_send![web, loadHTMLString: &*ns(&html), baseURL: base.as_deref()];
-    }
+    let shown: Option<Retained<WKNavigation>> =
+        unsafe { msg_send![web, loadHTMLString: &*ns(&html), baseURL: base.as_deref()] };
+    note_sent(delegate, shown);
     emit_security(delegate);
     delegate.queue_navigation();
 }
@@ -1758,14 +1741,7 @@ fn strict_decision(
     url: &str,
     exempt: bool,
 ) -> bool {
-    let passing = with_safety(delegate, |s| {
-        let passing = s.strict_loading && s.strict_url.as_deref() == Some(url);
-        if passing {
-            s.strict_loading = false;
-        }
-        passing
-    });
-    if passing || exempt {
+    if block_page_loading(delegate, action, url) || exempt {
         return true;
     }
     let source = unsafe { action.sourceFrame() };
@@ -1816,8 +1792,6 @@ fn strict_decision(
 fn show_strict_block(delegate: &PageDelegate, web: &WKWebView, url: &str) {
     let token = new_token(delegate);
     with_safety(delegate, |s| {
-        s.strict_url = Some(url.to_owned());
-        s.strict_loading = true;
         s.interstitial = None;
         s.error_title = "Page blocked".into();
         s.error_url = Some(url.to_owned());
@@ -1825,20 +1799,15 @@ fn show_strict_block(delegate: &PageDelegate, web: &WKWebView, url: &str) {
     });
     let html = text::strict_block_page(url, &token);
     let base = NSURL::URLWithString(&ns(url));
-    unsafe {
-        let _: Option<Retained<AnyObject>> =
-            msg_send![web, loadHTMLString: &*ns(&html), baseURL: base.as_deref()];
-    }
+    let shown: Option<Retained<WKNavigation>> =
+        unsafe { msg_send![web, loadHTMLString: &*ns(&html), baseURL: base.as_deref()] };
+    note_sent(delegate, shown.clone());
+    note_block_page(delegate, shown, url, BlockPage::Strict);
     crate::telemetry::note_webkit_count("blockerStrictBlocked");
     delegate.queue_navigation();
 }
 
-fn page_action(
-    delegate: &PageDelegate,
-    web: &WKWebView,
-    action: &WKNavigationAction,
-    url: &str,
-) -> bool {
+fn page_action(delegate: &PageDelegate, action: &WKNavigationAction, url: &str) -> bool {
     if !url.starts_with(&format!("{}:", text::PAGE_ACTION_SCHEME)) {
         return false;
     }
@@ -1853,54 +1822,49 @@ fn page_action(
         return true;
     }
     match name.as_str() {
-        "reload" => {
-            reload_error(delegate, web);
-        }
-        "back" => leave_interstitial(delegate, web),
-        "proceed" => proceed_through_interstitial(delegate, web),
+        "reload" => queue_delegate_step(delegate, Step::Reload { from_origin: false }),
+        "back" => queue_delegate_step(delegate, Step::LeaveError),
+        "proceed" => queue_delegate_step(delegate, Step::ProceedThroughError),
         _ => {}
     }
     true
 }
 
-fn reload_error(delegate: &PageDelegate, web: &WKWebView) -> bool {
-    let target = with_safety(delegate, |s| {
-        s.showing_error.then(|| s.error_url.clone()).flatten()
-    });
-    let Some(target) = target else {
-        return false;
-    };
-    with_safety(delegate, |s| s.showing_error = false);
-    start_loading(web, &target);
-    true
+fn error_reload_waiting(delegate: &PageDelegate) -> bool {
+    with_safety(delegate, |s| s.showing_error && s.error_url.is_some())
 }
 
-fn leave_interstitial(delegate: &PageDelegate, web: &WKWebView) {
-    if unsafe { web.canGoBack() } {
-        unsafe { web.goBack() };
-        return;
-    }
+fn take_error_reload(delegate: &PageDelegate) -> Option<String> {
+    with_safety(delegate, |s| {
+        let target = s.showing_error.then(|| s.error_url.clone()).flatten();
+        if target.is_some() {
+            s.showing_error = false;
+        }
+        target
+    })
+}
+
+fn leave_error(delegate: &PageDelegate) {
     with_safety(delegate, |s| {
         s.interstitial = None;
         s.showing_error = false;
     });
-    start_loading(web, "about:blank");
 }
 
-fn proceed_through_interstitial(delegate: &PageDelegate, web: &WKWebView) {
-    let Some(blocked) = with_safety(delegate, |s| s.interstitial.clone()) else {
-        return;
-    };
-    let Some(print) = blocked.fingerprint.clone().filter(|_| blocked.overridable) else {
-        return;
-    };
+fn take_proceed(delegate: &PageDelegate) -> Option<String> {
+    let blocked = with_safety(delegate, |s| {
+        s.interstitial.clone().filter(|blocked| {
+            proceed_still_warning(s.showing_error, s.error_url.as_deref(), &blocked.url)
+        })
+    })?;
+    let print = blocked
+        .fingerprint
+        .clone()
+        .filter(|_| blocked.overridable)?;
     let (store, private) = store_key(delegate);
     certs::allow(&store, private, &blocked.host, &print, &blocked.errors);
-    with_safety(delegate, |s| {
-        s.interstitial = None;
-        s.showing_error = false;
-    });
-    start_loading(web, &blocked.url);
+    leave_error(delegate);
+    Some(blocked.url)
 }
 
 fn adjust_snapshot(delegate: &PageDelegate, nav: &mut WebKitNavigation) {
@@ -1923,6 +1887,7 @@ fn provisional_started(delegate: &PageDelegate, web: &WKWebView) {
 }
 
 fn committed(delegate: &PageDelegate, web: &WKWebView) {
+    private_lists::committed(delegate, web);
     page_changed(delegate);
     let item = current_item(web);
     with_safety(delegate, |s| {
@@ -1937,39 +1902,14 @@ fn committed(delegate: &PageDelegate, web: &WKWebView) {
     schedule_history_save(delegate);
 }
 
-fn note_response(delegate: &PageDelegate, response: &AnyObject, main: bool) {
-    if !main {
-        return;
+fn response_hsts(response: &NSHTTPURLResponse) -> Option<(String, String)> {
+    let url = response.URL()?;
+    if !url.scheme()?.to_string().eq_ignore_ascii_case("https") {
+        return None;
     }
-    with_safety(delegate, |s| s.pending_hsts = None);
-    unsafe {
-        let http: bool = msg_send![response, isKindOfClass: objc2::class!(NSHTTPURLResponse)];
-        if !http {
-            return;
-        }
-        let url: Option<Retained<NSURL>> = msg_send![response, URL];
-        let Some(url) = url else {
-            return;
-        };
-        if url
-            .scheme()
-            .map(|s| s.to_string().to_lowercase())
-            .as_deref()
-            != Some("https")
-        {
-            return;
-        }
-        let Some(host) = url.host().map(|h| h.to_string()) else {
-            return;
-        };
-        let header: Option<Retained<NSString>> =
-            msg_send![response, valueForHTTPHeaderField: &*ns("Strict-Transport-Security")];
-        if let Some(header) = header {
-            with_safety(delegate, |s| {
-                s.pending_hsts = Some((host, header.to_string()))
-            });
-        }
-    }
+    let host = url.host()?;
+    let header = response.valueForHTTPHeaderField(&ns("Strict-Transport-Security"))?;
+    Some((host.to_string(), header.to_string()))
 }
 
 #[repr(C)]
@@ -2165,14 +2105,15 @@ fn answer_challenge(
         store,
         private,
         host,
-        print,
     } = check;
     let carried = crate::counted::carried();
     check_challenge_off_main(
         answer,
         trust,
-        |trust| security::evaluate(trust.address()),
-        move |errors| !errors.is_empty() && certs::allows(&store, private, &host, &print, errors),
+        |trust| examined::Examined::of(trust.address()),
+        move |examined| {
+            examined.allowed(|print, errors| certs::allows(&store, private, &host, print, errors))
+        },
         |work| {
             std::thread::Builder::new()
                 .name("ardia-webkit-trust".into())
@@ -2191,7 +2132,6 @@ struct ExceptionCheck {
     store: String,
     private: bool,
     host: String,
-    print: String,
 }
 
 unsafe fn exception_check(
@@ -2213,7 +2153,6 @@ unsafe fn exception_check(
         let host: Retained<NSString> = msg_send![&*space, host];
         let host = host.to_string();
         let (store, private) = store_key(delegate);
-        let print = security::fingerprint(trust as usize)?;
         if !certs::has_exception(&store, private, &host) {
             return None;
         }
@@ -2222,7 +2161,6 @@ unsafe fn exception_check(
             store,
             private,
             host,
-            print,
         })
     }
 }
@@ -2234,22 +2172,29 @@ fn adopt_download(delegate: &PageDelegate, web: &WKWebView, download: &AnyObject
     downloads::adopt(download, &profile, private, web);
 }
 
-fn response_policy(response: &AnyObject, main: bool, can_show: bool) -> isize {
-    let disposition: Option<String> = unsafe {
-        let http: bool = msg_send![response, isKindOfClass: objc2::class!(NSHTTPURLResponse)];
-        if http {
-            let value: Option<Retained<NSString>> =
-                msg_send![response, valueForHTTPHeaderField: &*ns("Content-Disposition")];
-            value.map(|v| v.to_string())
-        } else {
-            None
-        }
-    };
-    let attachment = text::content_disposition_attachment(disposition.as_deref());
-    if !can_show || (attachment && main) {
-        2
+fn response_policy(
+    navigation: &AnyObject,
+    set_pending_hsts: impl FnOnce(Option<(String, String)>),
+) -> WKNavigationResponsePolicy {
+    let main: bool = unsafe { msg_send![navigation, isForMainFrame] };
+    let inner: Option<Retained<NSURLResponse>> = unsafe { msg_send![navigation, response] };
+    let http = inner
+        .as_deref()
+        .and_then(|response| response.downcast_ref::<NSHTTPURLResponse>());
+    if main {
+        set_pending_hsts(http.and_then(response_hsts));
+    }
+    if inner.is_none() {
+        return WKNavigationResponsePolicy::Cancel;
+    }
+    let can_show: bool = unsafe { msg_send![navigation, canShowMIMEType] };
+    let disposition = http
+        .and_then(|response| response.valueForHTTPHeaderField(&ns("Content-Disposition")))
+        .map(|value| value.to_string());
+    if !can_show || (main && text::content_disposition_attachment(disposition.as_deref())) {
+        WKNavigationResponsePolicy::Download
     } else {
-        1
+        WKNavigationResponsePolicy::Allow
     }
 }
 
@@ -2321,7 +2266,13 @@ impl ClearAnswer {
 }
 
 enum HistoryOutcome {
-    Done,
+    Snapshot {
+        file: PathBuf,
+        written: bool,
+        waits: bool,
+        lost: bool,
+    },
+    Flushed(std::sync::mpsc::Sender<()>),
     SnapshotFailed,
     Cleared(PathBuf),
     StillOnDisk(PathBuf),
@@ -2334,13 +2285,7 @@ enum HistoryOutcome {
 
 fn run_history_job(job: HistoryJob) -> HistoryOutcome {
     match job {
-        HistoryJob::Write(save) => match write_history(save) {
-            Ok(()) => HistoryOutcome::Done,
-            Err(problem) => {
-                log::warn!("[webkit] a tab history snapshot couldn't be written: {problem}");
-                HistoryOutcome::SnapshotFailed
-            }
-        },
+        HistoryJob::Write(save) => saved_lists::write_and_settle(save),
         HistoryJob::Remove(folder) => match remove_history(&folder, None) {
             Ok(()) => HistoryOutcome::Cleared(folder),
             Err(not_removed) => {
@@ -2375,10 +2320,7 @@ fn run_history_job(job: HistoryJob) -> HistoryOutcome {
             }
         },
         HistoryJob::Answer(folder, answer) => HistoryOutcome::Answer(folder, answer),
-        HistoryJob::Flush(done) => {
-            let _ = done.send(());
-            HistoryOutcome::Done
-        }
+        HistoryJob::Flush(done) => HistoryOutcome::Flushed(done),
     }
 }
 
@@ -2466,6 +2408,7 @@ struct HistoryBacklog {
     jobs: VecDeque<crate::counted::Counted<HistoryJob>>,
     serviced: bool,
     snapshot_failed: bool,
+    waiting: VecDeque<PathBuf>,
     uncleared: HashSet<PathBuf>,
     in_trash: HashSet<PathBuf>,
     last_removal: HashMap<PathBuf, bool>,
@@ -2561,12 +2504,23 @@ impl HistoryQueue {
                 | HistoryJob::EmptyTrash(folder) => Some(folder.clone()),
                 _ => None,
             };
-            let outcome =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| job.run(run_history_job)))
-                    .unwrap_or_else(|_| {
-                        clearing.map_or(HistoryOutcome::SnapshotFailed, HistoryOutcome::StillOnDisk)
-                    });
+            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                job.run(|job| {
+                    if matches!(job, HistoryJob::Flush(_)) {
+                        self.write_all_that_wait();
+                    }
+                    run_history_job(job)
+                })
+            }))
+            .unwrap_or_else(|_| {
+                clearing.map_or(HistoryOutcome::SnapshotFailed, HistoryOutcome::StillOnDisk)
+            });
+            let room = matches!(outcome, HistoryOutcome::Snapshot { written: true, .. });
             self.record(outcome);
+            if room && let Some(save) = self.next_that_waits() {
+                let again = crate::counted::Counted::new(HistoryJob::Write(save));
+                self.backlog().jobs.push_front(again);
+            }
         }
     }
 
@@ -2578,7 +2532,19 @@ impl HistoryQueue {
                 drop(backlog);
                 answer.give(ok);
             }
-            HistoryOutcome::Done => {}
+            HistoryOutcome::Flushed(done) => {
+                drop(backlog);
+                let _ = done.send(());
+            }
+            HistoryOutcome::Snapshot {
+                file, waits, lost, ..
+            } => {
+                backlog.waiting.retain(|waiting| *waiting != file);
+                backlog.snapshot_failed |= lost;
+                if waits {
+                    backlog.waiting.push_back(file);
+                }
+            }
             HistoryOutcome::SnapshotFailed => backlog.snapshot_failed = true,
             HistoryOutcome::Cleared(folder) => {
                 backlog.uncleared.remove(&folder);
@@ -2640,7 +2606,10 @@ impl HistoryQueue {
         let backlog = self.backlog();
         Settled::of(
             true,
-            !backlog.snapshot_failed && backlog.uncleared.is_empty() && backlog.in_trash.is_empty(),
+            !backlog.snapshot_failed
+                && backlog.waiting.is_empty()
+                && backlog.uncleared.is_empty()
+                && backlog.in_trash.is_empty(),
         )
     }
 }
@@ -2734,9 +2703,14 @@ pub fn set_history_dir(dir: Option<PathBuf>) {
 }
 
 fn history_folder(profile: &str) -> Option<PathBuf> {
+    let session = if profile.contains('@') {
+        private_lists::session(profile)
+    } else {
+        profile.to_owned()
+    };
     HISTORY_DIR.with(|h| h.borrow().clone()).map(|dir| {
         dir.join("WebKit Tab History")
-            .join(format!("p{}", text::hex_upper(profile)))
+            .join(format!("p{}", text::hex_upper(&session)))
     })
 }
 
@@ -2889,22 +2863,6 @@ fn remove_history(
     empty_own_trash(&parent, &name)
 }
 
-fn history_marker(folder: &std::path::Path, kind: &str) -> PathBuf {
-    let name = folder
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    folder.with_file_name(format!("{name}.{kind}"))
-}
-
-fn restorable_snapshot(folder: &std::path::Path, saved: &serde_json::Value) -> bool {
-    let epoch = std::fs::read_to_string(history_marker(folder, "cleared")).ok();
-    saved.get("version").and_then(serde_json::Value::as_i64) == Some(1)
-        && epoch.is_none_or(|e| {
-            saved.get("epoch").and_then(serde_json::Value::as_str) == Some(e.as_str())
-        })
-}
-
 const MAX_COPIED_HISTORY_BYTES: usize = 32 * 1024 * 1024;
 const COPIED_HISTORY_WAITS: std::time::Duration = std::time::Duration::from_secs(60);
 
@@ -2913,7 +2871,7 @@ struct CopiedHistory {
     profile: String,
     generation: u64,
     url: String,
-    state: Vec<u8>,
+    state: Arc<[u8]>,
 }
 
 thread_local! {
@@ -2928,7 +2886,7 @@ pub fn copy_history(copy: &TabId, source: &TabId, profile: &str) {
     let live = with_page(source, |page| {
         let current = *page.delegate.ivars().profile.borrow() == profile
             && known_safety(&page.delegate, |s| {
-                !s.private && s.history_generation == generation
+                !s.private && s.history_generation == Some(generation)
             })
             .unwrap_or(false);
         current
@@ -2959,10 +2917,14 @@ pub fn keep_copied_history(waiting: impl Fn(&TabId) -> bool) {
             .borrow_mut()
             .retain(|tab, copied| copied.taken.elapsed() < COPIED_HISTORY_WAITS && waiting(tab))
     });
+    private_lists::retain_open(waiting);
 }
 
-fn take_copied_history(spec: &PageSpec) -> Option<(String, Vec<u8>)> {
+fn take_copied_history(spec: &PageSpec, restore: bool) -> Option<SavedList> {
     let copied = COPIED_HISTORY.with(|copies| copies.borrow_mut().remove(&spec.tab))?;
+    if !restore || spec.private {
+        return None;
+    }
     let folder = history_folder(&spec.profile)?;
     let current = copied.profile == spec.profile
         && copied.generation == history_generation(&folder)
@@ -2970,91 +2932,57 @@ fn take_copied_history(spec: &PageSpec) -> Option<(String, Vec<u8>)> {
     current.then_some((copied.url, copied.state))
 }
 
-fn saved_in_a_cleared_range(folder: &std::path::Path, saved: std::time::SystemTime) -> bool {
-    history_writes().lock().map_or(true, |writes| {
-        writes.cleared_ranges.get(folder).is_some_and(|ranges| {
-            ranges
-                .iter()
-                .any(|(from, cleared_at)| saved >= *from && saved < *cleared_at)
-        })
+fn history_to_restore(spec: &PageSpec) -> Option<SavedHistory> {
+    let restore = spec.history == crate::page::OpeningHistory::Saved && !spec.url.is_empty();
+    let copied = take_copied_history(spec, restore);
+    if !restore {
+        return None;
+    }
+    let folder = history_folder(&spec.profile)?;
+    let generation = history_generation(&folder);
+    let of_this_page = |(url, _): &SavedList| text::same_page(url, &spec.url);
+    let (_, state) = if spec.private {
+        private_lists::get(spec).filter(of_this_page)?
+    } else {
+        copied
+            .filter(of_this_page)
+            .or_else(|| saved_history(&folder, &spec.tab).filter(of_this_page))?
+    };
+    Some(SavedHistory { state, generation })
+}
+
+fn history_still_current(profile: &str, generation: u64) -> bool {
+    history_folder(profile).is_some_and(|folder| {
+        history_generation(&folder) == generation && !history_marker(&folder, "forgotten").exists()
     })
 }
 
-fn saved_history(folder: &std::path::Path, tab: &TabId) -> Option<(String, Vec<u8>)> {
-    if history_marker(folder, "forgotten").exists() {
-        return None;
-    }
-    let file = folder.join(text::hex_upper(tab.as_str()));
-    let opened_file::Opened::File(handle, info) =
-        opened_file::open(&file, opened_file::Links::Follow)
-    else {
-        return None;
-    };
-    if !info.is_file()
-        || info
-            .modified()
-            .is_ok_and(|saved| saved_in_a_cleared_range(folder, saved))
-    {
-        return None;
-    }
-    let data = opened_file::read_limited(handle, 32 * 1024 * 1024)?;
-    let saved = serde_json::from_slice::<serde_json::Value>(&data).ok()?;
-    if !restorable_snapshot(folder, &saved) {
-        return None;
-    }
-    let url = saved.get("url").and_then(serde_json::Value::as_str)?;
-    let state = saved.get("state").and_then(serde_json::Value::as_str)?;
-    use base64::Engine as _;
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(state)
-        .ok()?;
-    Some((url.to_owned(), bytes))
-}
-
-fn restore_history(web: &WKWebView, delegate: &PageDelegate, spec: &PageSpec) -> bool {
-    let copied = take_copied_history(spec);
-    if spec.private || spec.url.is_empty() {
-        return false;
-    }
-    let Some(folder) = history_folder(&spec.profile) else {
-        return false;
-    };
-    let Some((url, bytes)) = copied.or_else(|| saved_history(&folder, &spec.tab)) else {
-        return false;
-    };
-    if !text::same_page(&url, &spec.url) {
-        return false;
-    }
-    let responds: bool = unsafe { msg_send![web, respondsToSelector: sel!(setInteractionState:)] };
-    if !responds {
+fn apply_history(web: &WKWebView, state: &[u8]) -> bool {
+    if !responds(web, sel!(setInteractionState:)) {
         return false;
     }
     unsafe {
         let data: Retained<AnyObject> = msg_send![
             objc2::class!(NSData),
-            dataWithBytes: bytes.as_ptr().cast::<c_void>(),
-            length: bytes.len()
+            dataWithBytes: state.as_ptr().cast::<c_void>(),
+            length: state.len()
         ];
         let _: () = msg_send![web, setInteractionState: &*data];
     }
     let restored = unsafe { web.backForwardList().currentItem() }.is_some();
     if restored {
         crate::telemetry::note_webkit_count("historyRestored");
-    } else {
-        start_loading(web, &spec.url);
     }
-    let _ = delegate;
-    true
+    restored
 }
 
-fn live_history(web: &WKWebView) -> Option<(String, Vec<u8>)> {
+fn live_history(web: &WKWebView) -> Option<SavedList> {
     let item = (unsafe { web.backForwardList().currentItem() })?;
     let url = unsafe { item.URL() }
         .absoluteString()
         .map(|s| s.to_string())
         .unwrap_or_default();
-    let responds: bool = unsafe { msg_send![web, respondsToSelector: sel!(interactionState)] };
-    if !responds {
+    if !responds(web, sel!(interactionState)) || !responds(web, sel!(setInteractionState:)) {
         return None;
     }
     let state: Option<Retained<AnyObject>> = unsafe { msg_send![web, interactionState] };
@@ -3067,10 +2995,10 @@ fn live_history(web: &WKWebView) -> Option<(String, Vec<u8>)> {
         let pointer: *const c_void = msg_send![&*state, bytes];
         let pointer = pointer.cast::<u8>();
         let length: usize = msg_send![&*state, length];
-        if pointer.is_null() {
+        if pointer.is_null() || length == 0 || url.is_empty() {
             return None;
         }
-        std::slice::from_raw_parts(pointer, length).to_vec()
+        Arc::from(std::slice::from_raw_parts(pointer, length))
     };
     Some((url, bytes))
 }
@@ -3114,6 +3042,7 @@ struct HistoryWrites {
     written: HashMap<PathBuf, u64>,
     epochs: HashMap<PathBuf, Option<String>>,
     unmarked: HashSet<PathBuf>,
+    unwritten: Unwritten,
     next_ticket: u64,
 }
 
@@ -3122,28 +3051,19 @@ fn history_writes() -> &'static SafetyMutex<HistoryWrites> {
     WRITES.get_or_init(|| SafetyMutex::new(HistoryWrites::default()))
 }
 
-struct HistorySave {
-    file: PathBuf,
-    folder: PathBuf,
-    body: serde_json::Value,
-    state: Vec<u8>,
-    ticket: u64,
-    generation: u64,
-    epoch: Option<Option<String>>,
+fn forget_open_history(profile: &str) {
+    if let (Some(folder), Ok(mut writes)) = (history_folder(profile), history_writes().lock()) {
+        *writes.generations.entry(folder).or_insert(0) += 1;
+    }
 }
 
-fn history_generation(folder: &std::path::Path) -> u64 {
-    history_writes()
-        .lock()
-        .map(|w| w.generations.get(folder).copied().unwrap_or(0))
-        .unwrap_or(0)
+fn open_history(profile: &str) -> Option<u64> {
+    history_folder(profile).map(|folder| history_generation(&folder))
 }
 
 fn stamp_history(delegate: &PageDelegate) {
     let profile = delegate.ivars().profile.borrow().clone();
-    let generation = history_folder(&profile)
-        .map(|folder| history_generation(&folder))
-        .unwrap_or(0);
+    let generation = open_history(&profile);
     with_safety(delegate, |s| s.history_generation = generation);
 }
 
@@ -3194,8 +3114,11 @@ fn clear_history(profile: &str, since_ms: Option<f64>, done: Box<dyn FnOnce(bool
         let Ok(mut writes) = history_writes().lock() else {
             return;
         };
-        *writes.generations.entry(folder.clone()).or_insert(0) += 1;
+        let generation = writes.generations.entry(folder.clone()).or_insert(0);
+        *generation += 1;
+        let generation = *generation;
         writes.written.retain(|file, _| !file.starts_with(&folder));
+        writes.unwritten.clear(&folder, cutoff, generation);
     }
     if let Some(cutoff) = cutoff {
         if let Ok(mut writes) = history_writes().lock() {
@@ -3257,7 +3180,7 @@ fn mark_history_cleared(folder: &std::path::Path) {
 
 fn save_history_now(delegate: &PageDelegate) {
     if let Some(save) = history_snapshot(delegate) {
-        queue_history(HistoryJob::Write(save));
+        saved_lists::queue_save(save);
     }
 }
 
@@ -3266,7 +3189,7 @@ fn save_history_sync(delegate: &PageDelegate) {
     save_history_now(delegate);
 }
 
-fn write_history(save: HistorySave) -> std::io::Result<()> {
+fn write_history(save: HistorySave) -> std::io::Result<bool> {
     let HistorySave {
         file,
         folder,
@@ -3275,6 +3198,7 @@ fn write_history(save: HistorySave) -> std::io::Result<()> {
         ticket,
         generation,
         epoch,
+        saved,
     } = save;
     let uncached = epoch.is_none()
         && history_writes()
@@ -3285,13 +3209,13 @@ fn write_history(save: HistorySave) -> std::io::Result<()> {
     run_history_hook(&folder, HistoryHookPoint::MarkerRead);
     let epoch = {
         let Ok(mut writes) = history_writes().lock() else {
-            return Ok(());
+            return Ok(false);
         };
         if writes.generations.get(&folder).copied().unwrap_or(0) != generation
             || writes.written.get(&file).is_some_and(|last| *last > ticket)
             || writes.unmarked.contains(&folder)
         {
-            return Ok(());
+            return Ok(false);
         }
         writes.written.insert(file.clone(), ticket);
         match (epoch, read) {
@@ -3310,18 +3234,18 @@ fn write_history(save: HistorySave) -> std::io::Result<()> {
     let folder = folder.as_path();
     let file = file.as_path();
     if history_marker(folder, "forgotten").exists() {
-        return Ok(());
+        return Ok(false);
     }
     if let Some(epoch) = epoch {
         body["epoch"] = serde_json::Value::String(epoch);
     }
     let data = serde_json::to_vec(&body)?;
-    if data.len() > 32 * 1024 * 1024 {
-        return Ok(());
+    if data.len() > saved_lists::MAX_FILE_BYTES {
+        return Err(std::io::ErrorKind::FileTooLarge.into());
     }
     let _ = std::fs::create_dir_all(folder);
     let partial = file.with_extension("partial");
-    let written = std::fs::write(&partial, data);
+    let written = saved_lists::write_dated(&partial, &data, saved);
     let publishing = history_publishing();
     let current = history_writes()
         .lock()
@@ -3329,12 +3253,12 @@ fn write_history(save: HistorySave) -> std::io::Result<()> {
     if !current {
         drop(publishing);
         let _ = std::fs::remove_file(&partial);
-        return Ok(());
+        return Ok(false);
     }
     written?;
     let published = std::fs::rename(&partial, file);
     drop(publishing);
-    published
+    published.map(|()| true)
 }
 
 fn history_snapshot(delegate: &PageDelegate) -> Option<HistorySave> {
@@ -3346,6 +3270,7 @@ fn history_snapshot(delegate: &PageDelegate) -> Option<HistorySave> {
     }
     let profile = delegate.ivars().profile.borrow().clone();
     let folder = history_folder(&profile)?;
+    let generation = generation?;
     if generation != history_generation(&folder) {
         return None;
     }
@@ -3370,6 +3295,7 @@ fn history_snapshot(delegate: &PageDelegate) -> Option<HistorySave> {
         ticket,
         generation,
         epoch,
+        saved: std::time::SystemTime::now(),
     })
 }
 
@@ -3674,10 +3600,11 @@ mod history_tests {
             file,
             folder: folder.clone(),
             body: serde_json::json!({ "version": 1, "url": "https://slow.example" }),
-            state: vec![7; 4 * 1024 * 1024],
+            state: vec![7; 4 * 1024 * 1024].into(),
             ticket: 1,
             generation: history_generation(&folder),
             epoch: None,
+            saved: std::time::SystemTime::now(),
         };
         let writer = std::thread::spawn(move || write_history(save).is_ok());
         let waiting = || {
@@ -3729,10 +3656,11 @@ mod history_tests {
             file: file.clone(),
             folder: folder.clone(),
             body: serde_json::json!({ "version": 1, "url": "https://before-the-clear.example" }),
-            state: b"private history".to_vec(),
+            state: b"private history".as_slice().into(),
             ticket: 1,
             generation: history_generation(&folder),
             epoch: None,
+            saved: std::time::SystemTime::now(),
         };
         let clearing = folder.clone();
         hook_history(&folder, HistoryHookPoint::MarkerRead, move || {
@@ -3774,10 +3702,11 @@ mod history_tests {
             file: file.clone(),
             folder: folder.clone(),
             body: serde_json::json!({ "version": 1, "url": "https://stale.example" }),
-            state: Vec::new(),
+            state: Arc::default(),
             ticket: 1,
             generation: history_generation(&folder),
             epoch: Some(Some("before".into())),
+            saved: std::time::SystemTime::now(),
         };
         std::fs::write(&marker, "after the clear").unwrap();
         write_history(save).unwrap();
@@ -3801,10 +3730,11 @@ mod history_tests {
             file: file.clone(),
             folder: folder.clone(),
             body: serde_json::json!({ "version": 1, "url": "https://queued.example" }),
-            state: Vec::new(),
+            state: Arc::default(),
             ticket,
             generation,
             epoch: None,
+            saved: std::time::SystemTime::now(),
         };
         queue_history(HistoryJob::Write(save(1, generation)));
         if let Ok(mut writes) = history_writes().lock() {
@@ -3831,10 +3761,11 @@ mod history_tests {
             file: file.clone(),
             folder: folder.clone(),
             body: serde_json::json!({ "version": 1, "url": url }),
-            state: Vec::new(),
+            state: Arc::default(),
             ticket,
             generation,
             epoch: None,
+            saved: std::time::SystemTime::now(),
         };
         let read = || {
             std::fs::read(&file)
@@ -3854,6 +3785,215 @@ mod history_tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[test]
+    fn a_fresh_open_consumes_the_copy_without_restoring_either_list() {
+        use crate::page::OpeningHistory;
+        use saved_lists::SAVED_HISTORY_LOOKUPS;
+        let dir = tempfile::tempdir().unwrap();
+        let previous = HISTORY_DIR.replace(Some(dir.path().to_owned()));
+        let mut spec = PageSpec {
+            tab: TabId::new("fresh"),
+            profile: "Default".into(),
+            private: false,
+            url: "https://fresh.example/".into(),
+            zoom: 1.0,
+            muted: false,
+            inspectable: false,
+            hidden_until_painted: false,
+            backdrop: None,
+            generation: 1,
+            history: OpeningHistory::Fresh,
+            sink: Arc::new(|_, _| {}),
+        };
+        let folder = history_folder(&spec.profile).unwrap();
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join(text::hex_upper(spec.tab.as_str()));
+        snapshot_file(&file, &spec.url, None);
+        copy_history(&spec.tab, &spec.tab, &spec.profile);
+        let copied = || COPIED_HISTORY.with_borrow(|copies| copies.contains_key(&spec.tab));
+        assert!(copied());
+        SAVED_HISTORY_LOOKUPS.set(0);
+        assert!(history_to_restore(&spec).is_none());
+        assert_eq!(SAVED_HISTORY_LOOKUPS.get(), 0);
+        assert!(!copied());
+        assert!(history_to_restore(&spec).is_none());
+        assert_eq!(SAVED_HISTORY_LOOKUPS.get(), 0);
+        spec.history = OpeningHistory::Saved;
+        assert!(history_to_restore(&spec).is_some());
+        assert_eq!(SAVED_HISTORY_LOOKUPS.get(), 1);
+        HISTORY_DIR.set(previous);
+    }
+
+    #[test]
+    fn a_tab_woken_before_its_history_is_written_gets_the_list_it_slept_with() {
+        own_history_queue();
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("pWOKEN");
+        let tab = TabId::new("woken");
+        let file = folder.join(text::hex_upper(tab.as_str()));
+        let save = |ticket: u64, url: &str| HistorySave {
+            file: file.clone(),
+            ticket,
+            state: url.as_bytes().into(),
+            ..snapshot(&folder, url)
+        };
+        let woken = || saved_history(&folder, &tab).map(|(url, state)| (url, state.len()));
+        let list = |url: &str| Some((url.to_owned(), url.len()));
+        let drained = || {
+            let soon = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            history_queue().saved_by(soon)
+        };
+        saved_lists::queue_save(save(1, "https://older.example/"));
+        assert!(drained().succeeded);
+        assert_eq!(woken(), list("https://older.example/"));
+
+        refuse_history_worker(true);
+        saved_lists::queue_save(save(2, "https://slept.example/a"));
+        assert_eq!(woken(), list("https://slept.example/a"), "not written yet");
+        refuse_history_worker(false);
+        assert!(drained().succeeded);
+        assert_eq!(woken(), list("https://slept.example/a"), "from its file");
+        std::fs::remove_file(&file).unwrap();
+        assert_eq!(woken(), None, "memory lets go of a written list");
+
+        std::fs::remove_dir_all(&folder).unwrap();
+        std::fs::write(&folder, "in the way").unwrap();
+        saved_lists::queue_save(save(3, "https://slept.example/late"));
+        assert!(!drained().succeeded, "this write fails");
+        assert_eq!(woken(), list("https://slept.example/late"));
+        *history_writes()
+            .lock()
+            .unwrap()
+            .generations
+            .entry(folder.clone())
+            .or_insert(0) += 1;
+        assert_eq!(woken(), None, "a clear reaches the list in memory");
+
+        std::fs::remove_file(&folder).unwrap();
+        let huge = HistorySave {
+            state: vec![1; 25 * 1024 * 1024].into(),
+            ..save(4, "https://slept.example/huge")
+        };
+        history_queue().begin_capture();
+        assert!(!huge.fits());
+        saved_lists::queue_save(huge);
+        assert!(
+            !drained().succeeded,
+            "an oversized snapshot cannot be saved"
+        );
+        assert!(!file.exists());
+        let kept = Some(("https://slept.example/huge".to_owned(), 25 * 1024 * 1024));
+        assert_eq!(woken(), kept, "so it stays in memory");
+    }
+
+    #[test]
+    fn lists_that_couldnt_be_written_are_written_once_the_disk_takes_them() {
+        own_history_queue();
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("pRETRIED");
+        let file = |name: &str| folder.join(text::hex_upper(name));
+        let hour_ago = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+        let save = |name: &str, ticket: u64| {
+            saved_lists::queue_save(HistorySave {
+                file: file(name),
+                ticket,
+                saved: hour_ago,
+                ..snapshot(&folder, "https://slept.example/")
+            });
+        };
+        let soon = std::time::Duration::from_secs(5);
+        let quit = || history_queue().saved_by(std::time::Instant::now() + soon);
+        let slept = ["first", "second", "third", "fourth"];
+        let in_the_way = |name: &str| file(name).with_extension("partial");
+        let fail_all = |from: u64| {
+            for name in slept {
+                std::fs::create_dir_all(in_the_way(name)).unwrap();
+                let _ = std::fs::remove_file(file(name));
+            }
+            (from..)
+                .zip(slept)
+                .for_each(|(ticket, name)| save(name, ticket));
+            assert!(!quit().succeeded, "the disk takes nothing");
+        };
+        let take = |name: &str| std::fs::remove_dir(in_the_way(name)).unwrap();
+        let written = |name: &&str| file(name).exists();
+
+        fail_all(1);
+        ["first", "third", "fourth"].into_iter().for_each(take);
+        assert!(!quit().succeeded, "one of them still isn't saved");
+        assert_eq!(
+            slept.each_ref().map(written),
+            [true, false, true, true],
+            "one that still fails holds up no other"
+        );
+        let modified = std::fs::metadata(file("first")).unwrap().modified();
+        assert_eq!(modified.unwrap(), hour_ago, "with the time it was saved");
+        take("second");
+        assert!(quit().succeeded, "every list reached the disk in the end");
+        assert!(file("second").exists());
+
+        fail_all(5);
+        slept.into_iter().for_each(take);
+        save("open", 9);
+        let (done, finished) = std::sync::mpsc::channel();
+        let answer = ClearAnswer::new(Box::new(move |_| {
+            let _ = done.send(());
+        }));
+        queue_history(HistoryJob::Answer(folder.clone(), answer));
+        finished.recv_timeout(soon).unwrap();
+        assert_eq!(
+            slept.each_ref().map(written),
+            [true; 4],
+            "a write that works brings the others along"
+        );
+    }
+
+    #[test]
+    fn a_list_just_too_big_for_a_file_is_not_tried_again() {
+        own_history_queue();
+        let dir = tempfile::tempdir().unwrap();
+        let folder = dir.path().join("pHUGE");
+        let most_text = 32 * 1024 * 1024;
+        saved_lists::queue_save(HistorySave {
+            state: vec![1; most_text / 4 * 3 - 1].into(),
+            ..snapshot(&folder, "https://huge.example/")
+        });
+        let soon = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        assert!(
+            !history_queue().saved_by(soon).succeeded,
+            "the list was never saved"
+        );
+        assert!(!folder.join("TAB").exists());
+        assert!(
+            saved_lists::again(&folder.join("TAB")).is_none(),
+            "terminal captures release their reservation"
+        );
+        assert!(history_queue().backlog().waiting.is_empty());
+    }
+
+    #[test]
+    fn a_list_a_clear_of_recent_data_kept_is_still_written() {
+        own_history_queue();
+        let dir = tempfile::tempdir().unwrap();
+        set_history_dir(Some(dir.path().to_path_buf()));
+        let folder = history_folder("Default").unwrap();
+        let now = std::time::SystemTime::now();
+        let minutes = |count: u64| std::time::Duration::from_secs(count * 60);
+        refuse_history_worker(true);
+        saved_lists::queue_save(HistorySave {
+            saved: now - minutes(61),
+            ..snapshot(&folder, "https://slept.example/")
+        });
+        let cutoff = (now - minutes(60)).duration_since(std::time::UNIX_EPOCH);
+        clear_default(Some(cutoff.unwrap().as_secs_f64() * 1000.0));
+        refuse_history_worker(false);
+        let drained =
+            history_saved_by(std::time::Instant::now() + std::time::Duration::from_secs(5));
+        set_history_dir(None);
+        assert!(drained.succeeded);
+        assert!(folder.join("TAB").exists());
+    }
+
     fn own_history_queue() {
         OWN_HISTORY_QUEUE.with(|own| own.set(Some(Box::leak(Box::default()))));
     }
@@ -3863,10 +4003,11 @@ mod history_tests {
             file: folder.join("TAB"),
             folder: folder.to_path_buf(),
             body: serde_json::json!({ "version": 1, "url": url }),
-            state: b"private history".to_vec(),
+            state: b"private history".as_slice().into(),
             ticket: 1,
             generation: history_generation(folder),
             epoch: None,
+            saved: std::time::SystemTime::now(),
         }
     }
 
@@ -4033,7 +4174,7 @@ mod history_tests {
         if let Ok(bytes) = std::fs::read(&tab) {
             let left: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
             assert!(
-                !restorable_snapshot(&folder, &left),
+                !saved_lists::restorable_snapshot(&folder, &left),
                 "history from before the clear could be restored"
             );
         }
@@ -4290,9 +4431,36 @@ mod history_tests {
         let kept: serde_json::Value =
             serde_json::from_slice(&std::fs::read(&older).unwrap()).unwrap();
         assert!(
-            restorable_snapshot(&folder, &kept),
+            saved_lists::restorable_snapshot(&folder, &kept),
             "a kept snapshot still restores after the clear"
         );
+    }
+
+    #[test]
+    fn a_time_limited_clear_goes_by_when_a_list_was_saved_not_when_it_was_written() {
+        own_history_queue();
+        let dir = tempfile::tempdir().unwrap();
+        set_history_dir(Some(dir.path().to_path_buf()));
+        let folder = history_folder("Default").unwrap();
+        let minutes = |count: u64| std::time::Duration::from_secs(count * 60);
+        let now = std::time::SystemTime::now();
+        let tabs = [("before", now - minutes(61)), ("inside", now - minutes(59))];
+        for (name, saved) in tabs {
+            saved_lists::queue_save(HistorySave {
+                file: folder.join(text::hex_upper(name)),
+                saved,
+                ..snapshot(&folder, "https://slept.example/")
+            });
+        }
+        let soon = || std::time::Instant::now() + std::time::Duration::from_secs(5);
+        assert!(history_saved_by(soon()).succeeded, "both are written now");
+        let cutoff = (now - minutes(60)).duration_since(std::time::UNIX_EPOCH);
+        clear_default(Some(cutoff.unwrap().as_secs_f64() * 1000.0));
+        let drained = history_saved_by(soon());
+        set_history_dir(None);
+        assert!(drained.succeeded);
+        let left = tabs.map(|(name, _)| saved_history(&folder, &TabId::new(name)).is_some());
+        assert_eq!(left, [true, false], "only the list saved before the cutoff");
     }
 
     #[test]
@@ -4503,6 +4671,99 @@ mod history_tests {
 }
 
 #[cfg(test)]
+mod response_tests {
+    use super::*;
+    use objc2_web_kit::WKNavigationResponsePolicy as Policy;
+
+    struct Response {
+        main: bool,
+        can_show: bool,
+        inner: Option<Retained<NSURLResponse>>,
+    }
+
+    define_class!(
+        #[unsafe(super(NSObject))]
+        #[name = "ArdiaTestNavigationResponse"]
+        #[ivars = Response]
+        struct Navigation;
+
+        impl Navigation {
+            #[unsafe(method(isForMainFrame))]
+            fn main(&self) -> Bool {
+                Bool::new(self.ivars().main)
+            }
+
+            #[unsafe(method(canShowMIMEType))]
+            fn can_show(&self) -> Bool {
+                Bool::new(self.ivars().can_show)
+            }
+
+            #[unsafe(method_id(response))]
+            fn response(&self) -> Option<Retained<NSURLResponse>> {
+                self.ivars().inner.clone()
+            }
+        }
+    );
+
+    fn decide(main: bool, can_show: bool, inner: Option<Retained<NSURLResponse>>) -> Policy {
+        let is_http = inner
+            .as_deref()
+            .is_some_and(|r| r.downcast_ref::<NSHTTPURLResponse>().is_some());
+        let allocated = Navigation::alloc().set_ivars(Response {
+            main,
+            can_show,
+            inner,
+        });
+        let navigation: Retained<Navigation> = unsafe { msg_send![super(allocated), init] };
+        let mut noted = None;
+        let policy = response_policy(&navigation, |hsts| noted = Some(hsts));
+        let expected = is_http.then(|| ("example.com".to_string(), "max-age=60".to_string()));
+        assert_eq!(noted, main.then_some(expected));
+        policy
+    }
+
+    #[test]
+    fn a_missing_url_response_cancels_navigation_even_for_unsupported_content() {
+        assert_eq!(decide(true, true, None), Policy::Cancel);
+        assert_eq!(decide(false, false, None), Policy::Cancel);
+    }
+
+    #[test]
+    fn a_present_response_keeps_the_download_and_display_policies() {
+        let url = NSURL::URLWithString(&ns("https://example.com/")).unwrap();
+        let response = |disposition| {
+            let headers = NSDictionary::from_retained_objects(
+                &[
+                    &*ns("Content-Disposition"),
+                    &*ns("Strict-Transport-Security"),
+                ],
+                &[ns(disposition), ns("max-age=60")],
+            );
+            NSHTTPURLResponse::initWithURL_statusCode_HTTPVersion_headerFields(
+                NSHTTPURLResponse::alloc(),
+                &url,
+                200,
+                None,
+                Some(&headers),
+            )
+            .map(Retained::into_super)
+        };
+        assert_eq!(decide(true, true, response("inline")), Policy::Allow);
+        assert_eq!(decide(true, false, response("inline")), Policy::Download);
+        assert_eq!(decide(true, true, response("attachment")), Policy::Download);
+        assert_eq!(decide(false, true, response("attachment")), Policy::Allow);
+        let plain = NSURLResponse::initWithURL_MIMEType_expectedContentLength_textEncodingName(
+            NSURLResponse::alloc(),
+            &url,
+            Some(&ns("text/html")),
+            0,
+            None,
+        );
+        assert_eq!(decide(true, true, Some(plain)), Policy::Allow);
+    }
+}
+
+#[cfg(test)]
 mod challenge_tests {
     use super::*;
     use std::rc::Rc;
@@ -4562,7 +4823,7 @@ mod challenge_tests {
         check_challenge_off_main(
             answer,
             watched.held(),
-            |_| vec!["expired".into()],
+            |_| vec!["expired".to_owned()],
             |_| true,
             |work| {
                 drop(work);
@@ -4581,7 +4842,7 @@ mod challenge_tests {
         check_challenge_off_main(
             answer,
             watched.held(),
-            |_| vec!["expired".into()],
+            |_| vec!["expired".to_owned()],
             |_| true,
             inline,
             drop,
@@ -4610,7 +4871,7 @@ mod challenge_tests {
         check_challenge_off_main(
             answer,
             watched.held(),
-            |_| vec!["self-signed".into()],
+            |_| vec!["self-signed".to_owned()],
             move |errors| {
                 seen.fetch_add(errors.len(), Ordering::SeqCst);
                 true
@@ -4632,7 +4893,7 @@ mod challenge_tests {
         check_challenge_off_main(
             answer,
             watched.held(),
-            |_| Vec::new(),
+            |_| Vec::<String>::new(),
             |errors| !errors.is_empty(),
             inline,
             |job: MainJob| job(),

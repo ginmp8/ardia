@@ -2,6 +2,7 @@ use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use ardia_theme::tokens::{TypeSize, radius, space};
 use gpui::{
     AnyElement, App, ClickEvent, Element, ElementId, Image, ImageFormat, InteractiveElement,
     IntoElement, Modifiers, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
@@ -10,6 +11,7 @@ use gpui::{
 };
 use serde_json::{Value as JsonValue, json};
 
+use crate::platform::{file_address_path, is_windows_drive};
 use crate::runtime::{Coalesce, EventSink};
 use crate::snapshot::{MAX_DEPTH, Node, NodeKind, Snapshot};
 use crate::style::{CompiledStyle, ThemePalette, sanitize_px};
@@ -82,7 +84,7 @@ impl Materializer<'_> {
                 self.finish(element, index, node, style)
             }
             NodeKind::Image(source) => {
-                let resolved = match (resolve_image_source(source), self.image_loader) {
+                let resolved = match (source.resolved(), self.image_loader) {
                     (Some(kind), Some(loader)) => loader(kind),
                     (Some(ImageKind::Asset(asset)), None) => Some(gpui::ImageSource::from(asset)),
                     (Some(ImageKind::Inline(image)), None) => Some(gpui::ImageSource::from(image)),
@@ -179,7 +181,11 @@ impl Materializer<'_> {
     }
 
     fn placeholder(&self, message: String) -> AnyElement {
-        let mut element = div().px(px(6.0)).py(px(2.0)).rounded(px(4.0)).text_xs();
+        let mut element = div()
+            .px(px(space::S))
+            .py(px(space::XXS))
+            .rounded(px(radius::badge()))
+            .text_size(px(TypeSize::Small.points()));
         if let Some(color) = self.palette.get("danger") {
             element = element.text_color(color).border_1().border_color(color);
         }
@@ -276,18 +282,18 @@ impl Materializer<'_> {
         if let Some(handler) = handlers.scroll {
             let sink = self.sink.clone();
             element = element.on_scroll(move |event: &ScrollEvent, _, _| {
-                let (dx, dy, unit) = match event.delta {
-                    ScrollDelta::Pixels(delta) => {
-                        (f32::from(delta.x), f32::from(delta.y), "pixels")
-                    }
-                    ScrollDelta::Lines(delta) => (delta.x, delta.y, "lines"),
-                };
                 sink.send_coalesced(
                     generation,
                     handler,
-                    &json!({ "dx": finite(dx), "dy": finite(dy), "unit": unit }),
+                    &scroll_payload(event),
                     Coalesce::SumScroll,
                 );
+            });
+        }
+        if let Some(handler) = handlers.pinch {
+            let sink = self.sink.clone();
+            element = element.on_pinch(move |event, _, _| {
+                sink.send(generation, handler, &pinch_payload(event));
             });
         }
         let needs_id = handlers.any_stateful()
@@ -480,14 +486,6 @@ fn is_http_uri(source: &str) -> bool {
     lower.starts_with("https://") || lower.starts_with("http://")
 }
 
-fn is_windows_drive(path: &str) -> bool {
-    let bytes = path.as_bytes();
-    bytes.len() >= 3
-        && bytes[0].is_ascii_alphabetic()
-        && bytes[1] == b':'
-        && matches!(bytes[2], b'\\' | b'/')
-}
-
 fn local_image_path(source: &str) -> Option<PathBuf> {
     if source.is_empty() || source.len() > MAX_IMAGE_URI_BYTES || source.contains('\0') {
         return None;
@@ -498,13 +496,7 @@ fn local_image_path(source: &str) -> Option<PathBuf> {
     {
         let stripped = rest.strip_prefix("localhost").unwrap_or(rest);
         let decoded = decode_percent_path(stripped)?;
-        #[cfg(windows)]
-        let decoded = decoded
-            .strip_prefix('/')
-            .filter(|rest| is_windows_drive(rest))
-            .map(str::to_owned)
-            .unwrap_or(decoded);
-        let path = PathBuf::from(decoded);
+        let path = PathBuf::from(file_address_path(&decoded));
         return path.is_absolute().then_some(path);
     }
     if source.starts_with('/') || is_windows_drive(source) {
@@ -533,6 +525,35 @@ fn refined(mut base: StyleRefinement, extra: &StyleRefinement) -> StyleRefinemen
 
 fn finite(value: f32) -> f32 {
     sanitize_px(value).unwrap_or(0.0)
+}
+
+pub fn gesture_phase(phase: gpui::TouchPhase) -> &'static str {
+    match phase {
+        gpui::TouchPhase::Started => "started",
+        gpui::TouchPhase::Moved => "moved",
+        gpui::TouchPhase::Ended | gpui::TouchPhase::Cancelled => "ended",
+    }
+}
+
+pub fn pinch_payload(event: &gpui::PinchEvent) -> JsonValue {
+    json!({
+        "delta": finite(event.delta),
+        "x": finite(event.position.x.into()),
+        "y": finite(event.position.y.into()),
+        "phase": gesture_phase(event.phase),
+        "modifiers": modifiers_payload(event.modifiers),
+    })
+}
+
+pub fn scroll_payload(event: &ScrollEvent) -> JsonValue {
+    let (dx, dy, unit) = match event.delta {
+        ScrollDelta::Pixels(delta) => (f32::from(delta.x), f32::from(delta.y), "pixels"),
+        ScrollDelta::Lines(delta) => (delta.x, delta.y, "lines"),
+    };
+    json!({
+        "dx": finite(dx), "dy": finite(dy), "unit": unit,
+        "modifiers": modifiers_payload(event.modifiers),
+    })
 }
 
 pub fn modifiers_payload(modifiers: Modifiers) -> JsonValue {

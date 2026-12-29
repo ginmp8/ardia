@@ -1,15 +1,15 @@
-#[cfg(target_os = "linux")]
-mod linux;
-#[cfg(target_os = "macos")]
-mod macos;
-#[cfg(target_os = "windows")]
-mod windows;
+#[cfg_attr(target_os = "linux", path = "linux/mod.rs")]
+#[cfg_attr(target_os = "macos", path = "macos/mod.rs")]
+#[cfg_attr(windows, path = "windows/mod.rs")]
+mod native;
 
 #[cfg(any(test, feature = "test-hooks"))]
 pub mod conformance;
 #[cfg(any(test, feature = "test-hooks"))]
 pub mod mock;
 pub mod popup;
+pub mod process;
+pub mod scheduling;
 pub mod window;
 
 pub use window::{
@@ -28,13 +28,7 @@ impl OsKind {
     pub const ALL: [Self; 3] = [Self::Mac, Self::Windows, Self::Linux];
 
     pub const fn current() -> Self {
-        if cfg!(target_os = "macos") {
-            Self::Mac
-        } else if cfg!(target_os = "windows") {
-            Self::Windows
-        } else {
-            Self::Linux
-        }
+        native::os_kind()
     }
 
     pub const fn is_mac(self) -> bool {
@@ -63,6 +57,7 @@ pub enum HostCapability {
     CanHandoffCallerApp = 1 << 7,
     SupportsIcloudSync = 1 << 8,
     SupportsFolderSync = 1 << 9,
+    AnnouncesSystemWake = 1 << 10,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -82,7 +77,8 @@ impl HostCapabilities {
                 .with(HostCapability::CanJoinFullscreenSpaces, true)
                 .with(HostCapability::CanHandoffCallerApp, true)
                 .with(HostCapability::SupportsIcloudSync, true)
-                .with(HostCapability::SupportsFolderSync, true),
+                .with(HostCapability::SupportsFolderSync, true)
+                .with(HostCapability::AnnouncesSystemWake, true),
             OsKind::Windows => Self::EMPTY
                 .with(HostCapability::AppOwnsWindows, true)
                 .with(HostCapability::QuitsWithLastWindow, true)
@@ -156,6 +152,10 @@ impl HostCapabilities {
     pub const fn supports_folder_sync(self) -> bool {
         self.contains(HostCapability::SupportsFolderSync)
     }
+
+    pub const fn announces_system_wake(self) -> bool {
+        self.contains(HostCapability::AnnouncesSystemWake)
+    }
 }
 
 pub trait PlatformCapabilitiesProvider: Send + Sync {
@@ -168,53 +168,11 @@ pub struct NativePlatformCapabilities;
 
 impl PlatformCapabilitiesProvider for NativePlatformCapabilities {
     fn os(&self) -> OsKind {
-        native_os()
+        native::os_kind()
     }
 
     fn capabilities(&self) -> HostCapabilities {
-        native_capabilities()
-    }
-}
-
-pub fn native_capabilities_provider() -> NativePlatformCapabilities {
-    NativePlatformCapabilities
-}
-
-fn native_os() -> OsKind {
-    #[cfg(target_os = "macos")]
-    {
-        macos::os_kind()
-    }
-    #[cfg(target_os = "windows")]
-    {
-        windows::os_kind()
-    }
-    #[cfg(target_os = "linux")]
-    {
-        linux::os_kind()
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
-    {
-        OsKind::current()
-    }
-}
-
-fn native_capabilities() -> HostCapabilities {
-    #[cfg(target_os = "macos")]
-    {
-        macos::capabilities()
-    }
-    #[cfg(target_os = "windows")]
-    {
-        windows::capabilities()
-    }
-    #[cfg(target_os = "linux")]
-    {
-        linux::capabilities()
-    }
-    #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
-    {
-        HostCapabilities::current()
+        native::capabilities()
     }
 }
 
@@ -224,7 +182,7 @@ mod tests {
 
     use super::{
         HostCapabilities, HostCapability, NativePlatformCapabilities, OsKind,
-        PlatformCapabilitiesProvider, native_capabilities_provider,
+        PlatformCapabilitiesProvider,
     };
 
     #[test]
@@ -254,8 +212,7 @@ mod tests {
 
     #[test]
     fn provider_trait_is_object_safe_and_thread_safe() {
-        let provider: Arc<dyn PlatformCapabilitiesProvider> =
-            Arc::new(native_capabilities_provider());
+        let provider: Arc<dyn PlatformCapabilitiesProvider> = Arc::new(NativePlatformCapabilities);
         assert_eq!(provider.os(), OsKind::current());
         assert_eq!(provider.capabilities(), HostCapabilities::current());
         let boxed: Box<dyn PlatformCapabilitiesProvider> = Box::new(NativePlatformCapabilities);

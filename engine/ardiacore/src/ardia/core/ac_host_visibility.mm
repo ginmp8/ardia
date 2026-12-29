@@ -10,6 +10,7 @@
 #include "base/task/single_thread_task_runner.h"
 #include "base/time/time.h"
 #include "base/timer/timer.h"
+#include "chrome/browser/ardia/ac_page_commands.h"
 #include "chrome/browser/media/webrtc/media_capture_devices_dispatcher.h"
 #include "chrome/browser/media/webrtc/media_stream_capture_indicator.h"
 #include "chrome/browser/ui/tabs/public/tab_dialog_manager.h"
@@ -21,6 +22,7 @@
 #include "content/public/browser/web_contents_user_data.h"
 #include "ardia/core/ac_browser.h"
 #include "ardia/core/ac_hooks.h"
+#include "ardia/core/ac_permission_tab_shown.h"
 #include "ardia/core/ac_picture_in_picture.h"
 #include "ardia/core/ac_video_upscaling.h"
 
@@ -150,8 +152,9 @@ class ShownSlot : public content::WebContentsUserData<ShownSlot> {
 WEB_CONTENTS_USER_DATA_KEY_IMPL(ShownSlot);
 
 int Answer(content::WebContents* contents) {
-  std::optional<bool> shown = ShownByHost(contents);
-  return shown ? *shown : -1;
+  return PermissionTabShown(
+      ShownByHost(contents),
+      contents && contents->GetVisibility() == content::Visibility::VISIBLE);
 }
 
 int ShownUntilPageHidden(content::WebContents* contents) {
@@ -173,6 +176,9 @@ void NoteTabShownByHost(content::WebContents* contents, bool shown) {
   HostVisibility::CreateForWebContents(contents);
   TraceAutoPictureInPictureInputs(contents, shown ? "host shows tab" : "host hides tab");
   HostVisibility::FromWebContents(contents)->Note(shown);
+  if (shown) {
+    ardia::RefreshWebModalDialogs(contents);
+  }
   VideoUpscalingInputsChanged();
   if (auto* prompts = permissions::PermissionRequestManager::FromWebContents(contents)) {
     prompts->OnVisibilityChanged(contents->GetVisibility());
@@ -183,6 +189,9 @@ void NoteTabShownByHost(content::WebContents* contents, bool shown) {
 void NoteTabInShownSlot(content::WebContents* contents) {
   if (contents && !ShownSlot::FromWebContents(contents)) {
     ShownSlot::CreateForWebContents(contents);
+    if (!ShownByHost(contents).has_value()) {
+      ardia::RefreshWebModalDialogs(contents);
+    }
   }
 }
 

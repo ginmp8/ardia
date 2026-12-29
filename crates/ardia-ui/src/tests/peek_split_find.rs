@@ -299,10 +299,13 @@ fn flat_items(entries: &[MenuEntry]) -> Vec<MenuItem> {
 fn peek_page_shape(
     cx: &mut TestAppContext,
     frame: u8,
+    rounded: bool,
 ) -> (gpui::Corners<Pixels>, gpui::Corners<Pixels>) {
     let mut h = Harness::open(cx);
     h.act(Action::UpdateSettings {
-        patch: SettingsPatch::new().set("pageFrame", frame),
+        patch: SettingsPatch::new()
+            .set("pageFrame", frame)
+            .set("roundedCorners", rounded),
         from_sync: false,
     });
     let src = h.active();
@@ -339,8 +342,10 @@ fn find_steps_only_on_enter_and_reopens_from_find_next(cx: &mut TestAppContext) 
     assert_eq!(h.find_of(&tab).active, 1);
     h.keys("enter");
     assert_eq!(h.find_of(&tab).active, 2);
-    let w = h.bounds("find-bar").expect("bar").size.width;
-    assert_eq!(w, px(crate::content::find_bar::FIND_WIDTH));
+    let bar = h.bounds("find-bar").expect("bar");
+    assert_eq!(bar.size.width, px(crate::content::find_bar::FIND_WIDTH));
+    let close = h.bounds("find-close").expect("close");
+    assert_eq!(bar.right() - close.right(), close.top() - bar.top());
 }
 
 fn check_find_controls(h: &mut Harness<'_>) {
@@ -573,14 +578,21 @@ fn replace_feedback_wraps_then_leaves_the_controls_in_place(cx: &mut TestAppCont
         (1140., 620., false),
     ] {
         cx.update(|cx| cx.set_reduce_motion(still));
+        let _clock = super::support::SteppedClock::start();
         let (mut h, _, _) = split_two(cx);
+        h.b.settle_split_motion(h.cx);
         let tab = h.active();
         h.visual()
             .simulate_resize(gpui::size(gpui::px(width), gpui::px(height)));
+        let _clock = super::support::SteppedClock::start();
         h.keys("alt-cmd-f");
         h.typed("section 6");
         h.click("find-replace-input");
         h.typed("part");
+        let entrance = crate::primitives::tokens::duration::base() * 2;
+        motion_clock::advance(entrance);
+        h.cx.executor().advance_clock(entrance);
+        h.b.redraw(h.cx);
         let bar = h.bounds("find-bar").expect("bar");
         let button = h.bounds("find-replace-one").expect("replace");
         h.click("find-replace-one");
@@ -591,7 +603,6 @@ fn replace_feedback_wraps_then_leaves_the_controls_in_place(cx: &mut TestAppCont
             all,
         };
         assert!(h.host.calls().contains(&request(false)));
-        let _clock = super::support::SteppedClock::start();
         let note =
             ReplaceNote::of(false, 0, false, motion_clock::now_ms()).expect("non-editable page");
         h.host.set_replace_note(tab.clone(), note);
@@ -858,7 +869,7 @@ fn peek_bar_scrim_corners_and_click_origin_work_end_to_end(cx: &mut TestAppConte
     let peeked = h.active();
     assert!(split.pane_count() == 2 && peeked != source && split.contains(peeked.as_str()));
 
-    let (c, hole) = peek_page_shape(cx, 0);
+    let (c, hole) = peek_page_shape(cx, 0, false);
     let r = px(crate::little_ardia::small_chrome::SMALL_WINDOW_RADIUS);
     let z = px(0.);
     assert_eq!((c.bottom_left, c.bottom_right, c.top_left), (r, r, z));
@@ -871,8 +882,18 @@ fn peek_bar_scrim_corners_and_click_origin_work_end_to_end(cx: &mut TestAppConte
         ),
         (r, r, z, z)
     );
+    let (rounded, rounded_hole) = peek_page_shape(cx, 0, true);
+    let under_fillet = r * crate::content::peek_overlay::NATIVE_CORNER_INSIDE_FILLET;
+    assert_eq!(
+        (rounded.top_left, rounded.top_right),
+        (under_fillet, under_fillet)
+    );
+    assert_eq!((rounded.bottom_left, rounded.bottom_right), (r, r));
+    assert_eq!(rounded_hole, hole);
     for frame in [4, 9] {
-        assert_eq!(peek_page_shape(cx, frame).1, gpui::Corners::default());
+        let shape = peek_page_shape(cx, frame, false);
+        assert_eq!(shape.1, gpui::Corners::default());
+        assert_eq!(peek_page_shape(cx, frame, true), shape);
     }
 
     let mut h = Harness::open(cx);

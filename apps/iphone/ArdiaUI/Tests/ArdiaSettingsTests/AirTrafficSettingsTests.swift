@@ -1,5 +1,6 @@
 import ArdiaDesign
 import ArdiaShell
+import ArdiaTestSupport
 import Foundation
 import Testing
 @testable import ArdiaSettings
@@ -10,11 +11,13 @@ struct AirTrafficSettingsTests {
     SpaceEntry(id: "work", name: "Work", look: SpaceLook(preset: .orange)),
   ]
 
-  @Test func `the page has a route and a root row`() {
+  @Test func `the page has a route under General`() {
     #expect(SettingsPage(name: "airTraffic") == .airTraffic)
     #expect(SettingsPage.airTraffic.title == "Air Traffic Control")
+    #expect(SettingsPage.airTraffic.parents == [.general])
+    #expect(SettingsPage.airTraffic.tile.systemImage == "airplane")
     #expect(SettingsPage.airTraffic.isOffered(SettingsOffers(sync: false)))
-    #expect(SettingsRootRow.rows(SettingsOffers()).contains { $0.page == .airTraffic && $0.systemImage == "airplane" })
+    #expect(SettingsSearchIndex(services: DemoSettingsServices()).matches("air traffic").first?.page == .airTraffic)
   }
 
   @Test func `a new rule starts as an empty site rule for the first space`() {
@@ -97,14 +100,12 @@ struct AirTrafficSettingsTests {
     #expect(AirTrafficCopy.targetTitle(.space(id: "work"), spaces: spaces) == "Work")
     #expect(AirTrafficCopy.targetTitle(.space(id: "gone"), spaces: spaces) == "Missing Space")
     #expect(AirTrafficCopy.targetTitle(.incognito, spaces: spaces) == "Incognito")
-    #expect(AirTrafficCopy.targetSymbol(.incognito) == "eyes")
+    #expect(AirTrafficCopy.targetSymbol(.incognito) == ArdiaSymbol.eyes)
     #expect(AirTrafficCopy.countLine(3) == "3 of 100 rules")
   }
 
   @Test func `saved drafts route links through the store`() throws {
-    let name = "ardia.tests." + UUID().uuidString
-    let defaults = try #require(UserDefaults(suiteName: name))
-    defaults.removePersistentDomain(forName: name)
+    let defaults = ScratchDefaults()
     let store = AirTrafficStore(defaults: defaults)
     var draft = AirTrafficDraft(newRuleTargeting: .space(id: "work"), id: "jira")
     draft.kind = .contains

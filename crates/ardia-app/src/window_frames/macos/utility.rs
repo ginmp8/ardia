@@ -8,7 +8,7 @@ use super::{
     Aux, BOOK, Due, after, forget_aux, forget_aux_registration, main_screen, next_registration,
     observe, on_main_thread, prune_dead, run_on_main, save_aux, saved_string, screens, weak_window,
 };
-use crate::host_window::macos::FULL_SCREEN_MASK;
+use crate::host_window::backend::FULL_SCREEN_MASK;
 use crate::window_frames;
 
 unsafe fn visible_size(window: *mut AnyObject) -> Option<[f64; 2]> {
@@ -89,7 +89,7 @@ pub fn place_utility(handle: NativeWindowHandle, kind: UtilityWindowKind, focus:
     restore_and_watch_aux(native, kind);
     unsafe {
         if focus {
-            let _: () = msg_send![native, makeKeyAndOrderFront: std::ptr::null_mut::<AnyObject>()];
+            ardia_engine::macos::platform::show_in_front_with_keyboard(handle);
         } else {
             let _: () = msg_send![native, orderFront: std::ptr::null_mut::<AnyObject>()];
         }
@@ -228,11 +228,17 @@ fn restore_and_watch_aux(native: *mut AnyObject, kind: UtilityWindowKind) {
 }
 
 pub fn utility_native(window: &mut gpui::Window) -> Option<NativeWindowHandle> {
-    crate::host_window::macos::ns_window_ptr(window).map(|native| NativeWindowHandle(native.cast()))
+    crate::host_window::backend::ns_window_ptr(window)
+        .map(|native| NativeWindowHandle(native.cast()))
 }
 
-pub fn remember_utility_frame(window: &mut gpui::Window, kind: UtilityWindowKind) {
-    if let Some(native) = crate::host_window::macos::ns_window_ptr(window) {
+pub fn remember_utility_frame(
+    window: &mut gpui::Window,
+    kind: UtilityWindowKind,
+    _: Option<&std::path::Path>,
+    _: &mut gpui::App,
+) {
+    if let Some(native) = crate::host_window::backend::ns_window_ptr(window) {
         restore_and_watch_aux(native, kind);
     }
 }

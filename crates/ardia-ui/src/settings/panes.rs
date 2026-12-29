@@ -1,16 +1,17 @@
+use crate::primitives::tokens::typography::TextRole;
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::OnceLock;
 
-use crate::primitives::a11y::Accessible;
+use crate::primitives::a11y::{Accessible, Scale};
 use crate::scale::px;
 use ardia_state::commands::Command;
 use ardia_state::model::TabLayout;
+use ardia_state::platform::{Platform, PlatformProfile};
 use ardia_state::settings::{DEFAULT_PAGE_ZOOM_STOPS, OnLaunch, Settings, SettingsPatch};
-use ardia_state::shortcuts::Platform;
 use ardia_state::{Action, ProfileId};
 use ardia_theme::SidebarTextSize;
-use gpui::{AnyElement, Hsla, IntoElement, ParentElement, SharedString, Styled, div, prelude::*};
+use gpui::{AnyElement, IntoElement, ParentElement, SharedString, Styled, div, prelude::*};
 use serde_json::Value;
 
 use crate::look::Palette;
@@ -22,16 +23,21 @@ use crate::primitives::controls::{
 use crate::primitives::icons::{Icon, icon};
 use crate::primitives::list::{Row as FormRow, row_description, row_metrics};
 use crate::primitives::pop_up_menu::{self, PopUpChoice};
+use crate::primitives::reveal_highlight::{RevealFit, reveal_highlight};
 use crate::primitives::tokens::{radius, space};
 use crate::primitives::virtual_list::{VirtualItem, virtual_list};
 use crate::settings::SettingsWindowView;
+use crate::settings::front_window::{shown_auto_hide_tabs, shown_tab_layout};
 use crate::settings::memo::{Listed, Memos, Same, SameArc, group_piece, wrapped};
 use crate::settings::rows::{self, Act, Control, Custom, Pane, Row, rows_for};
 use crate::settings::shortcut_rows::{command_rows, expanded_rows, menu_anchor};
 
+mod app_icon;
+#[cfg_attr(target_os = "macos", path = "panes/macos.rs")]
+mod platform;
 mod shortcut_names;
 
-use crate::settings::subpages::Preferences;
+use crate::settings::subpages::{Preferences, search_engine};
 use shortcut_names::{PROFILE_ROW_KEYWORDS, fallback_path, menu_path_id, mouse_title};
 pub(crate) use shortcut_names::{conflict_names, profile_shortcut_rows};
 
@@ -44,7 +50,7 @@ pub const COLUMN_PAD_X: f32 = space::XXXL;
 pub const PANE_BOTTOM: f32 = 40.;
 pub const PICTURE_LARGE: f32 = 104.0;
 pub const PICTURE_MEDIUM: f32 = 84.0;
-pub const PICTURE_PRESS_SCALE: f32 = 0.985;
+pub const PICTURE_PRESS_SCALE: f32 = crate::primitives::tokens::press_scale::CONTROL;
 pub const PILL_HEIGHT: f32 = crate::primitives::controls::PUSH_HEIGHT;
 
 pub fn bool_value(settings: &Settings, key: &str) -> bool {
@@ -133,23 +139,12 @@ pub fn update_settings(patch: SettingsPatch) -> Action {
     }
 }
 
-fn text_style(size: f32, line: f32) -> gpui::Div {
-    div().text_size(px(size)).line_height(px(line))
-}
-
 pub fn body_text() -> gpui::Div {
-    use crate::primitives::tokens::{line_height, type_size};
-    text_style(type_size::body(), line_height::body())
+    TextRole::Body.apply(div())
 }
 
 pub fn caption_text() -> gpui::Div {
-    use crate::primitives::tokens::{line_height, type_size};
-    text_style(type_size::caption(), line_height::caption())
-}
-
-pub fn small_text() -> gpui::Div {
-    use crate::primitives::tokens::{line_height, type_size};
-    text_style(type_size::small(), line_height::body())
+    TextRole::Caption.apply(div())
 }
 
 pub fn snap(value: f64, min: f64, max: f64, step: f64) -> f64 {
@@ -159,10 +154,6 @@ pub fn snap(value: f64, min: f64, max: f64, step: f64) -> f64 {
         value
     };
     (stepped.clamp(min, max) * 1000.0).round() / 1000.0
-}
-
-pub(super) fn search_flash(p: &Palette) -> Hsla {
-    p.form_accent.opacity(if p.dark { 0.22 } else { 0.16 })
 }
 
 pub fn selected_profile(view: &SettingsWindowView) -> Option<ProfileId> {
@@ -433,7 +424,7 @@ pub(super) fn shortcut_map(view: &SettingsWindowView) -> Rc<ardia_state::shortcu
             SameArc(view.state.settings.clone()),
             SameArc(view.state.profile_order.clone()),
         ),
-        |_| view.state.shortcut_map(Platform::current()),
+        |_| view.state.current_shortcut_map(),
     )
 }
 
@@ -453,10 +444,10 @@ fn command_variant_title(id: &str) -> String {
         .unwrap_or_default()
 }
 
-fn custom_switcher_query(map: &ardia_state::shortcuts::ShortcutMap, platform: Platform) -> String {
+fn custom_switcher_query(map: &ardia_state::shortcuts::ShortcutMap) -> String {
     use ardia_state::ctrl_tab_keys as keys;
     match keys::ctrl_tab_custom_target(map) {
-        Some(keys::CtrlTabCustomTarget::Combo(combo)) => combo.format(platform),
+        Some(keys::CtrlTabCustomTarget::Combo(combo)) => combo.current_format(),
         Some(keys::CtrlTabCustomTarget::Command(id)) => command_variant_title(id),
         None => String::new(),
     }
@@ -464,16 +455,15 @@ fn custom_switcher_query(map: &ardia_state::shortcuts::ShortcutMap, platform: Pl
 
 fn custom_ctrl_tab_note(view: &SettingsWindowView) -> Option<AnyElement> {
     use ardia_state::ctrl_tab_keys as keys;
-    let platform = Platform::current();
     let map = shortcut_map(view);
     if keys::ctrl_tab_keys(&map) != keys::CtrlTabKeys::Custom {
         return None;
     }
     let p = view.look.p;
-    let query = custom_switcher_query(&map, platform);
+    let query = custom_switcher_query(&map);
     let restored = keys::ctrl_tab_combos(&map)
         .map(|combos| keys::ctrl_tab_overrides(&view.state.settings.shortcuts, combos, &map));
-    let switch_key = switch_tabs_key(platform);
+    let switch_key = switch_tabs_key(PlatformProfile::current().platform);
     let mut use_ctrl_tab = PushButton::new("ctrl-tab-use", format!("Use {switch_key}"), &p);
     use_ctrl_tab = match restored {
         Some(shortcuts) => {
@@ -496,11 +486,9 @@ fn custom_ctrl_tab_note(view: &SettingsWindowView) -> Option<AnyElement> {
             .items_center()
             .gap(px(space::S))
             .child(
-                div()
+                TextRole::Caption.apply(div())
                     .flex_1()
                     .min_w_0()
-                    .text_size(px(crate::primitives::tokens::type_size::caption()))
-                    .line_height(px(crate::primitives::tokens::line_height::caption()))
                     .text_color(p.text_secondary)
                     .child(format!(
                         "{switch_key} is set to something else in Shortcuts, so these apply to the Tab Switcher's own keys."
@@ -535,10 +523,8 @@ pub fn description(view: &SettingsWindowView, row: &Row) -> Option<SharedString>
             return crate::settings::extras::password_manager_description(view, &profile)
                 .map(SharedString::from);
         }
-        "profiles.offerToSavePasswords" => {
-            let profile = selected_profile(view).unwrap_or_else(|| default_profile(view));
-            crate::settings::extras::handed_over(view, &profile)
-                .or_else(|| crate::settings::extras::passwords_kept_off_note(view, &profile))
+        "profiles.offerToSavePasswords" | "profiles.addresses" | "profiles.cards" => {
+            return crate::settings::extras::autofill_note(view, row.id);
         }
         "tabs.newTabPosition"
             if ardia_state::strip_mode::new_tabs_beside_by_genius(
@@ -558,11 +544,10 @@ pub fn description(view: &SettingsWindowView, row: &Row) -> Option<SharedString>
             if let Some(warning) = auto_hide_conflicts(view) {
                 return Some(warning.into());
             }
-            let platform = Platform::current();
             let keys = shortcut_map(view)
                 .primary("toggleSidebar")
                 .map(|shortcut| {
-                    crate::i18n::tf(" {keys} toggles.", &[("keys", &shortcut.format(platform))])
+                    crate::i18n::tf(" {keys} toggles.", &[("keys", &shortcut.current_format())])
                 })
                 .unwrap_or_default();
             Some(crate::i18n::tf(
@@ -577,13 +562,12 @@ pub fn description(view: &SettingsWindowView, row: &Row) -> Option<SharedString>
             ))
         }
         "appearance.minimalismMode" => {
-            let platform = Platform::current();
             let keys = view
                 .state
-                .shortcut_map(platform)
+                .current_shortcut_map()
                 .primary("toggleMinimalism")
                 .map(|shortcut| {
-                    crate::i18n::tf(" {keys} toggles it.", &[("keys", &shortcut.format(platform))])
+                    crate::i18n::tf(" {keys} toggles it.", &[("keys", &shortcut.current_format())])
                 })
                 .unwrap_or_default();
             Some(crate::i18n::tf(
@@ -597,7 +581,7 @@ pub fn description(view: &SettingsWindowView, row: &Row) -> Option<SharedString>
         "general.separateDownloadFolders" if settings.separate_download_folders => Some("Turning this off uses the default profile’s folder for all profiles.".to_owned()),
         "tabs.newTabUrl" if invalid_tab_address(&view.new_tab_typed) => Some("Enter a valid address, such as example.com. Your previous address is still in use.".to_owned()),
         "tabs.buttons" if top_tabs(&view.state) => Some("Hide Tabs in the toolbar.".to_owned()),
-        "tabs.newTabOpens" if settings.minimalism_mode => Some(
+        "tabs.newTabOpens" | "appearance.newTabOpens" if settings.minimalism_mode => Some(
             "Minimalism mode opens the command bar. Your choice here comes back when you turn it off."
                 .to_owned(),
         ),
@@ -646,11 +630,9 @@ pub fn description(view: &SettingsWindowView, row: &Row) -> Option<SharedString>
         "general.engineMode" if view.host.engine_mode_switching() => {
             Some(crate::settings::engines::mode_footer(view))
         }
-        "general.openAtLogin" if view.login.is_some_and(|login| login.needs_approval) => Some(
-            crate::platform_copy::PlatformCopy::current()
-                .open_at_login_approval
-                .to_owned(),
-        ),
+        "general.openAtLogin" if view.login.is_some_and(|login| login.needs_approval) => {
+            Some(crate::platform_copy::OPEN_AT_LOGIN_APPROVAL.to_owned())
+        }
         "profiles.icon"
         | "profiles.syncThisProfile"
         | "profiles.clearBrowsingData"
@@ -685,14 +667,15 @@ fn version_details(view: &SettingsWindowView) -> AnyElement {
         .map(|about| about.app_version)
         .unwrap_or_default();
     let link = |id: &'static str, label: &'static str, msg: Msg| {
-        crate::primitives::controls::PushButton::link(
+        crate::primitives::controls::PushButton::sized_link(
             id,
             crate::i18n::t(label),
+            ardia_theme::tokens::TypeSize::Caption,
+            crate::primitives::controls::LinkTone::Form,
+            &p,
             view.emit.click(msg),
         )
         .debug_selector(move || id.into())
-        .text_size(px(crate::primitives::tokens::type_size::caption()))
-        .text_color(p.form_accent)
     };
     div()
         .flex()
@@ -738,11 +721,11 @@ fn row_shell(
     let id = SharedString::from(format!("setting:{}", row.id));
     let description = description(view, row);
     let detail = description.is_some() || below.is_some();
+    let wraps = row.id == "tabs.autoHideTabs";
     let body = FormRow::new(id, &p)
+        .when(wraps, FormRow::wrapping)
         .title(title_of(view, row))
-        .when(view.flashing(row.id), |this| {
-            this.highlight(search_flash(&p).opacity(view.flash_glow(row.id)))
-        })
+        .reveal(view.flash_glow(row.id))
         .when_some(link, |this, msg| this.on_click(view.emit.click(msg)))
         .when(detail, |this| {
             this.description_element(
@@ -750,14 +733,19 @@ fn row_shell(
                     .when_some(description, |this, text| {
                         this.child(
                             row_description(text, &p).when(description_warns(view, row), |note| {
-                                note.text_color(p.warning)
+                                note.text_color(p.panel_text.warning)
                             }),
                         )
                     })
                     .children(below),
             )
         })
-        .children(control.map(|control| div().flex_none().child(control)));
+        .children(control.map(|control| {
+            div()
+                .flex_none()
+                .when(wraps, |this| this.max_w_full())
+                .child(control)
+        }));
     div()
         .debug_selector(move || format!("setting:{}", row.id))
         .child(body)
@@ -787,16 +775,31 @@ fn section_header(
 
 fn form_field(view: &SettingsWindowView, row: &'static Row, body: AnyElement) -> AnyElement {
     let p = view.look.p;
-    div()
-        .id(SharedString::from(format!("setting:{}", row.id)))
-        .debug_selector(move || format!("setting:{}", row.id))
-        .rounded(px(radius::card()))
-        .when(view.flashing(row.id), |this| {
-            this.bg(search_flash(&p).opacity(view.flash_glow(row.id)))
-        })
-        .child(crate::primitives::sheets::sheet_label(&p).child(rows::shown_keys(row.title)))
-        .child(body)
-        .into_any_element()
+    revealed_block(
+        view,
+        row,
+        div()
+            .child(crate::primitives::sheets::sheet_label(&p).child(rows::shown_keys(row.title)))
+            .child(body),
+    )
+}
+
+pub(crate) fn revealed_block(
+    view: &SettingsWindowView,
+    row: &'static Row,
+    block: gpui::Div,
+) -> AnyElement {
+    reveal_highlight(
+        block
+            .id(SharedString::from(format!("setting:{}", row.id)))
+            .debug_selector(move || format!("setting:{}", row.id)),
+        RevealFit::Around {
+            corner: radius::card(),
+        },
+        view.flash_glow(row.id),
+        &view.look.p,
+    )
+    .into_any_element()
 }
 
 pub struct PopupItem {
@@ -826,18 +829,18 @@ pub fn pop_up_choices(items: &[PopupItem]) -> Vec<PopUpChoice> {
 
 pub fn popup(
     view: &SettingsWindowView,
-    id: &str,
+    named: (&str, impl Into<SharedString>),
     label: impl Into<SharedString>,
     min_width: f32,
     disabled: bool,
     items: Vec<PopupItem>,
 ) -> AnyElement {
-    popup_sized(view, (id, ""), label, min_width, disabled, items, false)
+    popup_sized(view, named, label, min_width, disabled, items, false)
 }
 
 pub(super) fn popup_sized(
     view: &SettingsWindowView,
-    (id, title): (&str, impl Into<SharedString>),
+    (id, name): (&str, impl Into<SharedString>),
     label: impl Into<SharedString>,
     min_width: f32,
     disabled: bool,
@@ -851,9 +854,9 @@ pub(super) fn popup_sized(
         .is_some_and(|item| item.verbatim);
     let popup_id = SharedString::from(format!("popup:{id}"));
     let trigger = if verbatim {
-        crate::primitives::controls::PopUp::raw(popup_id, label, &p)
+        crate::primitives::controls::PopUp::raw(popup_id, name, label, &p)
     } else {
-        crate::primitives::controls::PopUp::new(popup_id, label, &p)
+        crate::primitives::controls::PopUp::new(popup_id, name, label, &p)
     };
     let trigger = if fits_widest_choice {
         trigger.widest_of(
@@ -871,14 +874,34 @@ pub(super) fn popup_sized(
     } else {
         trigger
     };
-    popup_control(
-        view,
-        id,
-        trigger.label(title),
-        min_width,
-        disabled,
-        move || items,
-    )
+    popup_control(view, id, trigger, min_width, disabled, move || {
+        pop_up_choices(&items)
+    })
+}
+
+pub(super) fn profile_popup(
+    view: &SettingsWindowView,
+    id: &str,
+    title: &'static str,
+    current: &str,
+    min_width: f32,
+    pick: impl Fn(&str) -> Msg,
+) -> AnyElement {
+    let items: Vec<_> = pop_up_menu::profile_menu_rows(&view.state)
+        .map(|row| row.choice(row.id.as_str() == current, vec![pick(row.id.as_str())]))
+        .collect();
+    let label = items
+        .iter()
+        .find(|item| item.checked)
+        .map(|item| item.title.clone())
+        .unwrap_or_default();
+    let trigger = crate::primitives::controls::PopUp::raw(
+        SharedString::from(format!("popup:{id}")),
+        title,
+        label,
+        &view.look.p,
+    );
+    popup_control(view, id, trigger, min_width, false, move || items)
 }
 
 fn popup_control(
@@ -887,7 +910,7 @@ fn popup_control(
     trigger: crate::primitives::controls::PopUp,
     min_width: f32,
     disabled: bool,
-    build: impl FnOnce() -> Vec<PopupItem> + 'static,
+    build: impl FnOnce() -> Vec<PopUpChoice> + 'static,
 ) -> AnyElement {
     let open = view.menu.as_deref() == Some(id) && !disabled;
     let items = std::cell::LazyCell::new(build);
@@ -901,9 +924,10 @@ fn popup_control(
             .enumerate()
             .map(|(index, item)| FittedItem {
                 id: SharedString::from(format!("popup-item:{id}:{index}")),
-                label: item.label.clone(),
+                label: item.title.clone(),
                 checked: item.checked,
-                verbatim: item.verbatim,
+                verbatim: true,
+                swatch: item.swatch,
                 msgs: item.msgs.clone(),
                 ..FittedItem::default()
             })
@@ -923,7 +947,7 @@ fn popup_control(
                             Some(bounds),
                             &host,
                             &emit,
-                            &pop_up_choices(&items),
+                            &items,
                             window,
                             cx,
                         ) {
@@ -1085,19 +1109,20 @@ fn static_choice_popup(
         .unwrap_or_default();
     let trigger = crate::primitives::controls::PopUp::new(
         SharedString::from(format!("popup:{}", row.id)),
+        row.title,
         label,
         &view.look.p,
-    )
-    .label(row.title);
+    );
     popup_control(view, row.id, trigger, min_width, disabled, move || {
         options
             .iter()
-            .map(|&(value, title)| PopupItem {
-                value: Some(SharedString::new_static(value)),
-                label: rows::shown_keys(title),
-                checked: selected.is_some_and(|(selected, _)| *selected == value),
-                verbatim: false,
-                msgs: pick(value),
+            .map(|&(value, title)| {
+                PopUpChoice::new(
+                    rows::shown_keys(title),
+                    selected.is_some_and(|(selected, _)| *selected == value),
+                    pick(value),
+                )
+                .value(SharedString::new_static(value))
             })
             .collect()
     })
@@ -1124,14 +1149,14 @@ fn toggle(
     on: bool,
     msg: impl Fn(bool) -> Msg + 'static,
 ) -> AnyElement {
-    toggle_in(view, key, on, false, msg)
+    toggle_in(view, key, on, false, None, msg)
 }
 
 pub fn toggle_label(key: &str) -> SharedString {
-    toggle_label_on(ardia_state::shortcuts::Platform::current(), key).into()
+    toggle_label_on(PlatformProfile::current().platform, key).into()
 }
 
-pub fn toggle_label_on(platform: ardia_state::shortcuts::Platform, key: &str) -> String {
+pub fn toggle_label_on(platform: Platform, key: &str) -> String {
     let title = match key {
         "shareDiagnostics" => crate::settings::data::SHARING_TOGGLE,
         "sidebarTextContrast" => "Higher contrast sidebar text",
@@ -1145,6 +1170,7 @@ fn toggle_in(
     key: &'static str,
     on: bool,
     disabled: bool,
+    observed_control: Option<u16>,
     msg: impl Fn(bool) -> Msg + 'static,
 ) -> AnyElement {
     let emit = view.emit.clone();
@@ -1157,6 +1183,7 @@ fn toggle_in(
                 &view.look.p,
             )
             .label(toggle_label(key))
+            .observed_control(observed_control)
             .disabled(disabled)
             .on_toggle(move |value, window, cx| emit.send(msg(value), window, cx)),
         )
@@ -1164,8 +1191,19 @@ fn toggle_in(
 }
 
 pub(crate) fn setting_toggle(view: &SettingsWindowView, key: &'static str) -> AnyElement {
-    let on = bool_value(&view.state.settings, key);
-    toggle_in(view, key, on, false, move |value| set(key, value))
+    let settings = &view.state.settings;
+    let on = match key {
+        "commandBarShowPinned" => settings.command_bar_shows_pinned(),
+        _ => bool_value(settings, key),
+    };
+    toggle_in(
+        view,
+        key,
+        on,
+        false,
+        Some(crate::press_telemetry::dead_click::SETTINGS_TOGGLE),
+        move |value| set(key, value),
+    )
 }
 
 fn checklist(view: &SettingsWindowView, row: &'static Row, items: rows::Options) -> AnyElement {
@@ -1184,11 +1222,11 @@ fn checklist(view: &SettingsWindowView, row: &'static Row, items: rows::Options)
     let emit = view.emit.clone();
     let trigger = PopUp::raw(
         SharedString::from(format!("checklist:{}", row.id)),
+        row.title,
         summary,
         &p,
     )
-    .native(true)
-    .label(row.title);
+    .native(true);
     div()
         .debug_selector(move || format!("checklist:{}", row.id))
         .child(
@@ -1212,7 +1250,6 @@ fn checklist(view: &SettingsWindowView, row: &'static Row, items: rows::Options)
 }
 
 struct Card {
-    glass: bool,
     id: SharedString,
     title: &'static str,
     caption: SharedString,
@@ -1224,9 +1261,7 @@ struct Card {
 }
 
 fn picture_card(view: &SettingsWindowView, card: Card) -> AnyElement {
-    let hover_fill = view.look.p.row_hover;
     let Card {
-        glass,
         id,
         title,
         caption,
@@ -1261,29 +1296,9 @@ fn picture_card(view: &SettingsWindowView, card: Card) -> AnyElement {
                 .debug_selector(move || format!("{picture_selector}:picture"))
                 .w_full()
                 .h(px(height))
-                .when(glass, |face| {
-                    crate::primitives::glass::glass_surface_on(
-                        face,
-                        crate::primitives::glass::GlassRole::Control,
-                        p.glass_panel_tint,
-                    )
-                })
-                .rounded(px(radius::card()))
-                .overflow_hidden()
                 .flex()
-                .border(px(if selected { 2. } else { 1. }))
-                .border_color(if selected {
-                    p.form_accent
-                } else {
-                    p.group_stroke
-                })
-                .when(!selected, |this| {
-                    this.group_hover(group_name.clone(), move |style| style.bg(hover_fill))
-                })
-                .when(!crate::sidebar::motion_clock::still(), |this| {
-                    this.group_active(group_name, |style| style.scale(PICTURE_PRESS_SCALE))
-                })
-                .child(picture),
+                .child(picture)
+                .map(|face| PushButton::picture_frame(face, group_name, selected, &p)),
         )
         .child(
             div()
@@ -1300,9 +1315,8 @@ fn picture_card(view: &SettingsWindowView, card: Card) -> AnyElement {
                             this.child(icon(Icon::CheckCircleFill, 12., p.form_accent))
                         })
                         .child(
-                            div()
-                                .text_size(px(crate::primitives::tokens::type_size::small()))
-                                .line_height(px(crate::primitives::tokens::line_height::small()))
+                            TextRole::Supporting
+                                .apply(div())
                                 .text_color(if selected { p.text } else { p.text_secondary })
                                 .child(title),
                         ),
@@ -1335,21 +1349,17 @@ fn card_picture(
             "auto" => div()
                 .size_full()
                 .flex()
-                .child(
-                    div()
-                        .flex_1()
-                        .h_full()
-                        .child(mw::mode(false, (mw::CARD_INNER_RADIUS, 0.))),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .h_full()
-                        .child(mw::mode(true, (0., mw::CARD_INNER_RADIUS))),
-                )
+                .child(div().flex_1().h_full().child(mw::mode(
+                    &view.look.theme_in(false),
+                    (mw::CARD_INNER_RADIUS, 0.),
+                )))
+                .child(div().flex_1().h_full().child(mw::mode(
+                    &view.look.theme_in(true),
+                    (0., mw::CARD_INNER_RADIUS),
+                )))
                 .into_any_element(),
             other => mw::mode(
-                other == "dark",
+                &view.look.theme_in(other == "dark"),
                 (mw::CARD_INNER_RADIUS, mw::CARD_INNER_RADIUS),
             ),
         },
@@ -1358,6 +1368,7 @@ fn card_picture(
         "tabs.tabSwitcherView" => mw::switcher_view(p, value),
         "tabs.afterClosingTab" => mw::after_closing(p, value, top, right),
         "appearance.addressBar" => mw::address_bar(p, value),
+        "appearance.newTabCommandBar" => mw::new_tab_command_bar(p, value == "expanded"),
         "appearance.commandBarPlacement" => {
             let address = if top {
                 "toolbar".to_owned()
@@ -1396,8 +1407,6 @@ fn cards(
             picture_card(
                 view,
                 Card {
-                    glass: view.look.glass
-                        && !matches!(row.id, "appearance.theme" | "appearance.interfaceStyle"),
                     id: SharedString::from(format!("card:{}:{value}", row.id)),
                     title,
                     caption: SharedString::new_static(caption),
@@ -1427,15 +1436,7 @@ fn cards(
     if labelled {
         form_field(view, row, body)
     } else {
-        div()
-            .id(SharedString::from(format!("setting:{}", row.id)))
-            .debug_selector(move || format!("setting:{}", row.id))
-            .rounded(px(radius::card()))
-            .when(view.flashing(row.id), |this| {
-                this.bg(search_flash(&view.look.p).opacity(view.flash_glow(row.id)))
-            })
-            .child(body)
-            .into_any_element()
+        revealed_block(view, row, div().child(body))
     }
 }
 
@@ -1450,57 +1451,17 @@ fn profile_colour(view: &SettingsWindowView, row: &'static Row) -> AnyElement {
     else {
         return div().into_any_element();
     };
-    let preset = target.preset;
-    let detail = target.detail();
-    let chosen = Some(preset);
-    let edited = target
-        .stored
-        .as_deref()
-        .map(|theme| crate::primitives::theme_bridge::hsla(theme.accent()));
-    let swatch_row = div()
-        .debug_selector(move || format!("setting:{}", row.id))
-        .child(
-            FormRow::new(SharedString::from(format!("setting:{}", row.id)), &p)
-                .title(rows::shown_keys(row.title))
-                .description(detail)
-                .when(view.flashing(row.id), |this| {
-                    this.highlight(search_flash(&p).opacity(view.flash_glow(row.id)))
-                })
-                .child(te::swatches(&view.emit, &profile_id, chosen, edited)),
-        )
-        .into_any_element();
-    let editor = div()
-        .p(px(space::L))
-        .child(te::editor(
-            &view.emit,
-            &view.host,
-            target,
-            view.theme_stop,
-            &p,
-        ))
-        .into_any_element();
+    let editor = div().child(te::editor(
+        &view.emit,
+        &view.host,
+        target,
+        view.theme_stop,
+        &p,
+        te::arc_button(view, profile_id),
+    ));
     div()
-        .child(
-            crate::primitives::list::group_header(&p, "Theme", None).child(
-                div().flex_none().child({
-                    let emit = view.emit.clone();
-                    let host = view.host.clone();
-                    let profile = profile_id;
-                    PushButton::new("theme-import-arc", "Import from Arc…", &p).on_click(
-                        move |_, window, cx| {
-                            te::import_from_arc(
-                                emit.clone(),
-                                host.clone(),
-                                profile.clone(),
-                                window,
-                                cx,
-                            )
-                        },
-                    )
-                }),
-            ),
-        )
-        .child(group(&p, vec![swatch_row, editor]))
+        .child(crate::primitives::list::group_header(&p, "Theme", None))
+        .child(revealed_block(view, row, editor))
         .into_any_element()
 }
 
@@ -1562,22 +1523,6 @@ fn bookmark_count(tree: &std::sync::Arc<ardia_state::bookmarks::BookmarkTree>) -
         *counted = Some((std::sync::Arc::downgrade(tree), count));
         count
     })
-}
-
-pub fn shown_tab_layout(state: &ardia_state::BrowserState) -> TabLayout {
-    state
-        .focus_order
-        .iter()
-        .chain(state.window_order.iter())
-        .find(|id| {
-            state
-                .windows
-                .get(*id)
-                .is_some_and(|window| window.kind.shows_sidebar())
-        })
-        .map_or(state.settings.tab_layout, |window| {
-            state.tab_layout(window.as_str())
-        })
 }
 
 fn tab_layout(view: &SettingsWindowView, row: &'static Row) -> AnyElement {
@@ -1654,7 +1599,6 @@ fn tab_strip_mode(view: &SettingsWindowView, row: &'static Row) -> AnyElement {
                 picture_card(
                     view,
                     Card {
-                        glass: view.look.glass,
                         id: SharedString::from(format!("card:{}:{value}", row.id)),
                         title,
                         caption: caption.into(),
@@ -1698,7 +1642,6 @@ fn tab_indicator(view: &SettingsWindowView, row: &'static Row) -> AnyElement {
                     picture_card(
                         view,
                         Card {
-                            glass: false,
                             id: SharedString::from(format!("card:{}:{value}", row.id)),
                             title,
                             caption: caption.into(),
@@ -1755,7 +1698,7 @@ fn amount_slider(
     row: &Row,
     id: &'static str,
     fraction: f32,
-    label: String,
+    scale: Scale,
     reset: Option<Msg>,
     change: impl Fn(f32) -> Msg + 'static,
 ) -> AnyElement {
@@ -1773,9 +1716,10 @@ fn amount_slider(
                 .on_click(view.emit.click(msg))
         }))
         .child(
-            div().w(px(160.)).px(px(7.)).child(
+            crate::primitives::controls::slider_well(id).child(
                 Slider::new(SharedString::from(format!("slider:{id}")), fraction, &p)
-                    .keyboard(title_of(view, row), label.clone())
+                    .contained()
+                    .keyboard(title_of(view, row), scale)
                     .on_change(move |fraction, window, cx| emit.send(change(fraction), window, cx)),
             ),
         )
@@ -1785,7 +1729,93 @@ fn amount_slider(
                 .text_right()
                 .text_size(px(crate::primitives::tokens::type_size::small()))
                 .text_color(p.text_secondary)
-                .child(label),
+                .child(scale.shown(fraction)),
+        )
+        .into_any_element()
+}
+
+fn caption_colors(opacity: u8) -> (gpui::Hsla, gpui::Hsla) {
+    use crate::primitives::theme_bridge::hsla;
+    use ardia_theme::tokens::media;
+
+    (
+        hsla(media::FOREGROUND),
+        hsla(media::BACKDROP.with_alpha(f32::from(opacity) / 100.)),
+    )
+}
+
+fn caption_scene(color: gpui::Hsla) -> gpui::Hsla {
+    use crate::primitives::theme_bridge::{hsla, theme_color};
+    use ardia_theme::tokens::{media, opacity};
+
+    let scene = theme_color(color).opaque();
+    if scene.contrast_ratio(media::FOREGROUND) >= 4.5 {
+        hsla(scene)
+    } else {
+        hsla(scene.mix(media::BACKDROP, opacity::MUTED))
+    }
+}
+
+fn caption_preview(settings: &Settings, p: &Palette) -> AnyElement {
+    use crate::primitives::tokens::spacing;
+    use ardia_state::settings::{CaptionWeight, Placement};
+    use ardia_theme::tokens::opacity;
+    use gpui::FontWeight;
+
+    let (size, line_height, _) = TextRole::Title.metrics();
+    let (text, backdrop) = caption_colors(settings.pip_caption_opacity);
+    let scale = f32::from(settings.pip_caption_size) / 100.;
+    let weight = match settings.pip_caption_weight {
+        CaptionWeight::Regular => FontWeight::NORMAL,
+        CaptionWeight::Medium => FontWeight::MEDIUM,
+        CaptionWeight::Bold => FontWeight::BOLD,
+    };
+    let lines = [
+        "The sun is rising",
+        "over the mountains",
+        "and the lake below.",
+    ];
+    div()
+        .debug_selector(|| "pip-caption-preview".into())
+        .mx(px(ROW_PAD_X))
+        .mb(px(ROW_PAD_Y))
+        .min_h(px(line_height * 6. + spacing(space::L)))
+        .rounded(px(radius::control()))
+        .bg(gpui::linear_gradient(
+            150.,
+            gpui::linear_color_stop(
+                caption_scene(p.accent.blend(p.scrim.alpha(opacity::MUTED))),
+                0.,
+            ),
+            gpui::linear_color_stop(
+                caption_scene(p.accent.blend(p.on_accent.opacity(opacity::DIMMED))),
+                1.,
+            ),
+        ))
+        .flex()
+        .flex_col()
+        .items_center()
+        .py(px(spacing(space::L)))
+        .when(settings.pip_caption_position == Placement::Bottom, |this| {
+            this.justify_end()
+        })
+        .child(
+            div()
+                .rounded(px(radius::badge()))
+                .px(px(spacing(space::M)))
+                .py(px(spacing(space::XS)))
+                .bg(backdrop)
+                .text_color(text)
+                .text_size(px(size * scale))
+                .line_height(px(line_height * scale))
+                .font_weight(weight)
+                .text_center()
+                .children(
+                    lines
+                        .into_iter()
+                        .take(usize::from(settings.pip_caption_lines))
+                        .map(|line| div().child(crate::i18n::text(line))),
+                ),
         )
         .into_any_element()
 }
@@ -1799,17 +1829,12 @@ fn page_frame(view: &SettingsWindowView, row: &Row) -> AnyElement {
     } else {
         settings.page_frame
     };
-    let label = if shown <= 0.0 {
-        "None".to_owned()
-    } else {
-        format!("{shown:.0} pt")
-    };
     amount_slider(
         view,
         row,
         "pageFrame",
         (shown / max) as f32,
-        label,
+        Scale::new(0.0, max, " pt").lowest("None"),
         None,
         move |fraction| {
             let next = (f64::from(fraction) * max).round();
@@ -1833,18 +1858,12 @@ fn glass_tint(view: &SettingsWindowView, row: &Row) -> AnyElement {
     } else {
         0.0
     };
-    let percent = (shown * 100.0).round();
-    let label = if percent <= 0.0 {
-        "Off".to_owned()
-    } else {
-        format!("{percent:.0} %")
-    };
     amount_slider(
         view,
         row,
         "glassTint",
         shown as f32,
-        label,
+        Scale::new(0.0, 100.0, " %").lowest("Off"),
         None,
         |fraction| {
             let next = (f64::from(fraction) * 100.0).round() / 100.0;
@@ -1872,7 +1891,7 @@ fn tab_corners(view: &SettingsWindowView, row: &Row) -> AnyElement {
         row,
         "tabCornerRadius",
         (value / TAB_CORNERS_MAX).clamp(0.0, 1.0) as f32,
-        format!("{value:.0} pt"),
+        Scale::new(0.0, TAB_CORNERS_MAX, " pt"),
         reset,
         |fraction| {
             set(
@@ -1903,90 +1922,7 @@ type MenuLayout = (
 
 fn menu_layout() -> &'static MenuLayout {
     static LAYOUT: OnceLock<MenuLayout> = OnceLock::new();
-    LAYOUT.get_or_init(build_menu_paths)
-}
-
-#[cfg(target_os = "macos")]
-fn build_menu_paths() -> MenuLayout {
-    use crate::settings::shortcut_rows::listed_per_variant;
-    use ardia_engine::macos::menu::{Menu, MenuContext, MenuItem, dia_menu_bar};
-    fn shortcut_id(id: &str, arg: Option<&str>) -> String {
-        match (id, arg) {
-            ("quit", _) => "std:quit:".to_owned(),
-            (id, Some(arg)) if listed_per_variant(id) => format!("{id}:{arg}"),
-            _ => id.to_owned(),
-        }
-    }
-
-    fn walk(
-        menu: &Menu,
-        hidden: bool,
-        path: &mut Vec<String>,
-        out: &mut HashMap<String, Vec<String>>,
-    ) {
-        path.push(menu.title.clone());
-        for item in &menu.items {
-            match item {
-                MenuItem::Command(command)
-                    if (command.hidden == hidden && command.arg.is_none())
-                        || (!hidden && listed_per_variant(&command.command)) =>
-                {
-                    let id = shortcut_id(&command.command, command.arg.as_deref());
-                    out.entry(id).or_insert_with(|| path.clone());
-                }
-                MenuItem::Standard(standard)
-                    if !hidden && !standard.hidden && !standard.alternate =>
-                {
-                    out.entry(format!("std:{}", standard.action))
-                        .or_insert_with(|| path.clone());
-                }
-                MenuItem::Submenu(menu) => walk(menu, hidden, path, out),
-                _ => {}
-            }
-        }
-        path.pop();
-    }
-    let bar = dia_menu_bar(&MenuContext {
-        app_name: "Ardia".to_owned(),
-        ..MenuContext::default()
-    });
-    let mut out = HashMap::new();
-    for hidden in [false, true] {
-        for menu in &bar.menus {
-            walk(menu, hidden, &mut Vec::new(), &mut out);
-        }
-    }
-    let order = bar.menus.iter().map(|menu| menu.title.clone()).collect();
-    let mut positions = HashMap::new();
-    fn standards(items: &[MenuItem], positions: &mut HashMap<String, usize>, at: &mut usize) {
-        for item in items {
-            match item {
-                MenuItem::Command(command) => {
-                    let id = shortcut_id(&command.command, command.arg.as_deref());
-                    positions.entry(id).or_insert(*at);
-                    *at += 1;
-                }
-                MenuItem::Standard(standard) => {
-                    positions
-                        .entry(format!("std:{}", standard.action))
-                        .or_insert(*at);
-                    *at += 1;
-                }
-                MenuItem::Submenu(menu) => standards(&menu.items, positions, at),
-                MenuItem::Separator => {}
-            }
-        }
-    }
-    let mut at = 0;
-    for menu in &bar.menus {
-        standards(&menu.items, &mut positions, &mut at);
-    }
-    (out, order, positions)
-}
-
-#[cfg(not(target_os = "macos"))]
-fn build_menu_paths() -> MenuLayout {
-    (HashMap::new(), Vec::new(), HashMap::new())
+    LAYOUT.get_or_init(platform::build_menu_paths)
 }
 
 #[derive(Clone)]
@@ -2080,11 +2016,10 @@ fn shortcut_sections(
     filter: ShortcutFilter,
     layer: &ardia_state::shortcuts::ShiftLayer,
 ) -> ShortcutSections {
-    let platform = Platform::current();
     let filter_query = query.trim().to_lowercase();
     let words: Vec<&str> = filter_query.split_whitespace().collect();
-    let combo = ardia_state::shortcuts::Shortcut::parse_search(query, platform);
-    let combo_keys = combo.map(|combo| (combo, combo.format(platform)));
+    let combo = ardia_state::shortcuts::Shortcut::current_search(query);
+    let combo_keys = combo.map(|combo| (combo, combo.current_format()));
     let mut found_by_keyword = false;
     let indices: Vec<usize> = resolved
         .iter()
@@ -2187,7 +2122,7 @@ fn other_keys(
 }
 
 fn resolve_shortcuts(view: &SettingsWindowView) -> Vec<ResolvedShortcut> {
-    let platform = Platform::current();
+    let platform = PlatformProfile::current().platform;
     let sources = ardia_state::shortcuts::default_sources(platform, &view.state.profile_order);
     let overrides = &view.state.settings.shortcuts;
     let map = crate::keybindings::resolve_bindings_on(&sources, overrides, &view.shift_layer);
@@ -2201,7 +2136,7 @@ fn resolve_shortcuts(view: &SettingsWindowView) -> Vec<ResolvedShortcut> {
             crate::keybindings::mouse_chord(stored).map(|chord| (id.as_str(), chord))
         })
         .collect();
-    let mut listed: Vec<ListedShortcut> = command_rows()
+    let mut listed: Vec<ListedShortcut> = command_rows(platform)
         .filter(|(_, id, _)| {
             paths.contains_key(menu_anchor(id))
                 || (paths.is_empty() && !id.starts_with("std:"))
@@ -2346,20 +2281,6 @@ pub(crate) fn auto_hide_conflicts(view: &SettingsWindowView) -> Option<String> {
     })
 }
 
-fn auto_hide_tabs_control(view: &SettingsWindowView, key: &'static str) -> AnyElement {
-    div()
-        .flex()
-        .items_center()
-        .gap(px(space::L))
-        .children(
-            hide_tabs_entry(view)
-                .map(|entry| shortcut_key_fields(view, entry, "tabs-shortcut"))
-                .unwrap_or_default(),
-        )
-        .child(setting_toggle(view, key))
-        .into_any_element()
-}
-
 fn clear_button(
     view: &SettingsWindowView,
     id: SharedString,
@@ -2383,12 +2304,20 @@ pub(super) fn shortcut_override_count(settings: &Settings) -> usize {
     settings.shortcuts.len() + settings.mouse_shortcuts.len()
 }
 
-fn shortcut_list(view: &SettingsWindowView) -> AnyElement {
-    let p = view.look.p;
-    let mut group = p;
-    if !view.look.high_contrast {
-        group.divider = p.divider.opacity(0.6);
+fn shortcut_divider(divider: gpui::Hsla, high_contrast: bool) -> gpui::Hsla {
+    if high_contrast {
+        divider
+    } else {
+        divider.opacity(ardia_theme::tokens::opacity::MUTED)
     }
+}
+
+fn shortcut_list(view: &SettingsWindowView, row: &'static Row) -> AnyElement {
+    let p = view.look.p;
+    let group = Palette {
+        divider: shortcut_divider(p.divider, view.look.high_contrast),
+        ..p
+    };
     let (resolved, shown) = shortcut_state(view);
     let customized = shortcut_override_count(&view.state.settings);
     let filter_label = ShortcutFilter::ALL
@@ -2445,7 +2374,7 @@ fn shortcut_list(view: &SettingsWindowView) -> AnyElement {
             )
             .child(popup(
                 view,
-                "shortcutFilter",
+                ("shortcutFilter", "Filter shortcuts"),
                 filter_label,
                 122.,
                 false,
@@ -2460,25 +2389,21 @@ fn shortcut_list(view: &SettingsWindowView) -> AnyElement {
                         )))),
                 ),
             );
+    let fit = RevealFit::Around {
+        corner: radius::card(),
+    };
     div()
         .debug_selector(|| "setting:shortcuts.menuCommands".into())
-        .child(toolbar)
+        .child(reveal_highlight(toolbar, fit, view.flash_glow(row.id), &p))
         .when(shown.indices.is_empty(), |this| {
-            this.child(
-                div()
-                    .mt(px(space::HUGE))
-                    .flex()
-                    .flex_col()
-                    .items_center()
-                    .gap(px(space::S))
-                    .text_color(p.text_secondary)
-                    .child(icon(Icon::Search, 22., p.text_tertiary))
-                    .child(
-                        div()
-                            .text_size(px(crate::primitives::tokens::type_size::body()))
-                            .child(crate::i18n::t("No matching commands")),
-                    ),
-            )
+            this.child(div().mt(px(space::HUGE)).flex().child(
+                crate::primitives::list::empty_state(
+                    Icon::Search,
+                    crate::i18n::t("No matching commands"),
+                    None,
+                    &p,
+                ),
+            ))
         })
         .child(
             virtual_list("settings:shortcuts", &view.scroll)
@@ -2502,9 +2427,7 @@ fn shortcut_list(view: &SettingsWindowView) -> AnyElement {
 fn plugin_list(view: &SettingsWindowView, row: &'static Row) -> AnyElement {
     let p = view.look.p;
     let rows = crate::settings::extras::plugin_list_rows(view);
-    div()
-        .id(SharedString::from(format!("setting:{}", row.id)))
-        .debug_selector(move || format!("setting:{}", row.id))
+    let list = div()
         .child(
             crate::primitives::list::group_header(&p, row.section, None).child(
                 PushButton::new(
@@ -2519,8 +2442,8 @@ fn plugin_list(view: &SettingsWindowView, row: &'static Row) -> AnyElement {
             ),
         )
         .child(group(&p, rows))
-        .children(crate::settings::extras::inspector_link(view))
-        .into_any_element()
+        .children(crate::settings::extras::inspector_link(view));
+    revealed_block(view, row, list)
 }
 
 pub(crate) const OPEN_URL_COMMAND: &str = "settings:openUrl:";
@@ -2543,25 +2466,17 @@ pub const APP_ICON_COLUMN: f32 = 72.0;
 fn app_icon_picker(view: &SettingsWindowView, row: &'static Row) -> AnyElement {
     let p = view.look.p;
     let current = view.host.current_app_icon();
-    let hover_fill = p.row_hover;
-    let grid = div()
-        .flex()
-        .flex_wrap()
-        .gap_x(px(space::S))
-        .gap_y(px(space::ML))
-        .children(view.app_icons().iter().map(|choice| {
-            let selected = current.as_deref() == Some(choice.id.as_str());
-            let label = SharedString::from(if choice.flat {
-                format!("{}, painted", choice.name)
-            } else {
-                choice.name.clone()
-            });
-            let id = choice.id.clone();
-            crate::primitives::controls::PushButton::choice(
-                SharedString::from(format!("app-icon:{id}")),
-                label.clone(),
-                selected,
-            )
+    let card = |choice: &crate::host::AppIconChoice| {
+        let selected = current.as_deref() == Some(choice.id.as_str());
+        let label = SharedString::from(if choice.flat {
+            format!("{}, painted", choice.name)
+        } else {
+            choice.name.clone()
+        });
+        let id = choice.id.clone();
+        let group_name = SharedString::from(format!("app-icon:{id}"));
+        crate::primitives::controls::PushButton::choice(group_name.clone(), label.clone(), selected)
+            .group(group_name.clone())
             .debug_selector({
                 let id = id.clone();
                 move || format!("app-icon:{id}")
@@ -2577,44 +2492,48 @@ fn app_icon_picker(view: &SettingsWindowView, row: &'static Row) -> AnyElement {
             )))))
             .child(
                 div()
+                    .id("picture")
                     .size(px(APP_ICON_CARD))
-                    .rounded(px(radius::sheet()))
                     .flex()
                     .items_center()
                     .justify_center()
-                    .border(px(if selected { 2. } else { 1. }))
-                    .border_color(if selected {
-                        p.form_accent
-                    } else {
-                        p.group_stroke
-                    })
-                    .when(!selected, |this| {
-                        this.hover(move |style| style.bg(hover_fill))
-                    })
                     .children(
                         choice
                             .preview
                             .clone()
                             .map(|image| gpui::img(image).size(px(APP_ICON_SIZE))),
-                    ),
+                    )
+                    .map(|face| PushButton::picture_frame(face, group_name, selected, &p)),
             )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(space::XS))
-                    .when(selected, |this| {
-                        this.child(icon(Icon::CheckCircleFill, 12., p.form_accent))
-                    })
-                    .child(
-                        div()
-                            .text_size(px(crate::primitives::tokens::type_size::small()))
-                            .text_color(if selected { p.text } else { p.text_secondary })
-                            .truncate()
-                            .child(choice.name.clone()),
-                    ),
-            )
-        }));
+            .child(app_icon::label(choice, selected, &p))
+    };
+    let choices = view.app_icons();
+    let both = choices.iter().any(|c| c.flat) && choices.iter().any(|c| !c.flat);
+    let grid = div().flex().flex_col().gap(px(space::ML)).children(
+        [
+            (false, "glass", "Liquid Glass"),
+            (true, "painted", "Painted"),
+        ]
+        .into_iter()
+        .filter(|(flat, ..)| choices.iter().any(|c| c.flat == *flat))
+        .map(|(flat, key, title)| {
+            div()
+                .debug_selector(move || format!("app-icon-style:{key}"))
+                .children(both.then(|| {
+                    crate::primitives::controls::section_label(title, &p)
+                        .inset(0.)
+                        .spacing(0., space::S)
+                }))
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_x(px(space::S))
+                        .gap_y(px(space::ML))
+                        .children(choices.iter().filter(|c| c.flat == flat).map(&card)),
+                )
+        }),
+    );
     let picker = div()
         .flex()
         .flex_col()
@@ -2708,7 +2627,7 @@ fn custom_control(view: &SettingsWindowView, row: &'static Row, which: Custom) -
                 .as_ref()
                 .is_some_and(|current| current.ask_where_to_save);
             let locked = current.is_none_or(|current| current.managed);
-            toggle_in(view, "askWhereToSave", on, locked, |on| {
+            toggle_in(view, "askWhereToSave", on, locked, None, |on| {
                 Msg::Command(SharedString::from(format!("settings:askWhereToSave:{on}")))
             })
         }
@@ -2799,30 +2718,25 @@ fn custom_control(view: &SettingsWindowView, row: &'static Row, which: Custom) -
         Custom::PageEngine => crate::settings::engines::page_engine_control(view),
         Custom::WebsiteEngines => crate::settings::engines::website_engines_control(view),
         Custom::SearchEngine => {
-            let engines = view.state.search_engines();
-            let current = view.state.default_search_engine().id;
+            let engines = search_engine::offered_engines(view);
+            let current = search_engine::default_engine(view).id;
             let options = engines
                 .iter()
                 .map(|e| (e.id.clone(), e.name.clone()))
                 .collect();
-            let locked = crate::settings::subpages::controlling_extension(view).is_some();
+            let locked = search_engine::choice_locked(view);
             raw_choice_popup(view, row, &current, options, 160., locked, |value| {
                 vec![set("searchEngine", value.to_owned())]
             })
         }
-        Custom::DefaultProfile => {
-            let current = settings.default_profile_id.clone();
-            let options = view
-                .state
-                .profile_order
-                .iter()
-                .filter_map(|id| view.state.profile(id.as_str()))
-                .map(|profile| (profile.id.to_string(), profile.name.clone()))
-                .collect();
-            raw_choice_popup(view, row, &current, options, 160., false, |value| {
-                vec![set("defaultProfileId", value.to_owned())]
-            })
-        }
+        Custom::DefaultProfile => profile_popup(
+            view,
+            row.id,
+            row.title,
+            &settings.default_profile_id,
+            160.,
+            |value| set("defaultProfileId", value.to_owned()),
+        ),
         Custom::Badges => {
             let on = settings.show_unread_counts || settings.show_top_app_badges;
             toggle(view, "badges", on, |on| {
@@ -2934,6 +2848,43 @@ fn custom_control(view: &SettingsWindowView, row: &'static Row, which: Custom) -
                 },
             )
         }
+        Custom::CaptionPreview => {
+            PushButton::new("reset-pip-captions", "Reset to Defaults", &view.look.p)
+                .on_click(view.emit.click(patch(SettingsPatch::reset_pip_captions())))
+                .into_any_element()
+        }
+        Custom::CaptionSize | Custom::CaptionOpacity => {
+            let (key, value, min, range) = if which == Custom::CaptionSize {
+                ("pipCaptionSize", settings.pip_caption_size, 75., 65.)
+            } else {
+                ("pipCaptionOpacity", settings.pip_caption_opacity, 0., 100.)
+            };
+            amount_slider(
+                view,
+                row,
+                key,
+                (f32::from(value) - min) / range,
+                Scale::new(f64::from(min), f64::from(min + range), "%"),
+                None,
+                move |fraction| set(key, (min + fraction * range).round() as u8),
+            )
+        }
+        Custom::CaptionLines => {
+            let emit = view.emit.clone();
+            Segmented::new(
+                "choice:pipCaptionLines",
+                usize::from(settings.pip_caption_lines - 1),
+                &view.look.p,
+            )
+            .label(row.title)
+            .option("1", None)
+            .option("2", None)
+            .option("3", None)
+            .on_select(move |index, window, cx| {
+                emit.send(set("pipCaptionLines", index + 1), window, cx);
+            })
+            .into_any_element()
+        }
         Custom::GlassTint => glass_tint(view, row),
         Custom::HighContrast => {
             let on = settings.high_contrast_text(crate::look::system_increase_contrast());
@@ -2989,8 +2940,7 @@ fn custom_control(view: &SettingsWindowView, row: &'static Row, which: Custom) -
         Custom::TabCorners => tab_corners(view, row),
         Custom::CtrlTab => {
             let (label, command) = if ctrl_tab_is_custom(view) {
-                let platform = Platform::current();
-                let query = custom_switcher_query(&view.state.shortcut_map(platform), platform);
+                let query = custom_switcher_query(&view.state.current_shortcut_map());
                 (
                     "Show shortcut",
                     SharedString::from(format!("{}{query}", super::KEYS_COMMAND)),
@@ -3058,6 +3008,7 @@ fn custom_control(view: &SettingsWindowView, row: &'static Row, which: Custom) -
         | Custom::ShortcutList
         | Custom::PluginList
         | Custom::AppIcon
+        | Custom::SecureDns
         | Custom::SearchControlled
         | Custom::InstalledExtensions => div().into_any_element(),
         Custom::ExportBookmarks => crate::settings::subpages::export_bookmarks_control(view),
@@ -3112,18 +3063,10 @@ pub fn kept_site_rows(view: &SettingsWindowView) -> Vec<AnyElement> {
         .into_iter()
         .map(|site| {
             let label = site.clone();
-            div()
-                .min_h(px(ROW_MIN_HEIGHT))
-                .px(px(ROW_PAD_X))
-                .py(px(ROW_PAD_Y))
-                .flex()
-                .items_center()
-                .gap(px(space::L))
-                .child(icon(Icon::Globe, 14., p.icon))
-                .child(
+            crate::primitives::list::Row::new(SharedString::from(format!("kept-site:{site}")), &p)
+                .icon(icon(Icon::Globe, 14., p.icon))
+                .title_element(
                     div()
-                        .flex_1()
-                        .min_w_0()
                         .truncate()
                         .text_size(px(crate::primitives::tokens::type_size::body()))
                         .child(label),
@@ -3140,7 +3083,7 @@ pub fn kept_site_rows(view: &SettingsWindowView) -> Vec<AnyElement> {
                                 Icon::Trash,
                                 &p,
                             )
-                            .size(ardia_theme::tokens::icon_button::S)
+                            .size(ardia_theme::tokens::icon_button::M)
                             .tooltip("Remove", &p)
                             .label(crate::i18n::tf("Remove {site}", &[("site", &site)]))
                             .on_click(view.emit.click(Msg::Command(SharedString::from(format!(
@@ -3214,11 +3157,11 @@ pub fn kept_site_sheet(view: &SettingsWindowView, error: Option<&'static str>) -
                 .debug_selector(|| "kept-site-field".into()),
         )
         .when_some(error, |this, error| {
-            this.child(
-                crate::primitives::sheets::sheet_note(p.destructive)
-                    .debug_selector(|| "kept-site-error".into())
-                    .child(error),
-            )
+            this.child(crate::primitives::sheets::sheet_message(
+                p.destructive,
+                "kept-site-error",
+                error,
+            ))
         })
         .child(dialog_actions(
             None,
@@ -3328,6 +3271,16 @@ fn inline_row(view: &SettingsWindowView, row: &'static Row) -> AnyElement {
         Control::Custom(Custom::Buttons) => {
             row_shell(view, row, Some(buttons_checklist(view)), None, None)
         }
+        Control::Custom(Custom::CaptionPreview) => div()
+            .child(row_shell(
+                view,
+                row,
+                Some(custom_control(view, row, Custom::CaptionPreview)),
+                None,
+                None,
+            ))
+            .child(caption_preview(settings, &view.look.p))
+            .into_any_element(),
         Control::Custom(which) => row_shell(
             view,
             row,
@@ -3350,7 +3303,13 @@ fn standalone(view: &SettingsWindowView, row: &'static Row) -> AnyElement {
             };
             let is_bool = matches!(settings.get(key), Some(Value::Bool(_)));
             cards(view, row, true, &current, options, move |value| {
-                if is_bool {
+                if key == "newTabCommandBar" && value == "expanded" {
+                    patch(
+                        SettingsPatch::new()
+                            .set(key, value.to_owned())
+                            .set("commandBarShowPinned", Value::Null),
+                    )
+                } else if is_bool {
                     set(key, value == "true")
                 } else {
                     set(key, value.to_owned())
@@ -3361,15 +3320,18 @@ fn standalone(view: &SettingsWindowView, row: &'static Row) -> AnyElement {
             .mt(px(SECTION_TOP))
             .child(sync_section(view))
             .into_any_element(),
-        Control::Custom(Custom::ProfileBar) => profile_bar(view),
+        Control::Custom(Custom::ProfileBar) => {
+            revealed_block(view, row, div().child(profile_bar(view)))
+        }
         Control::Custom(Custom::ProfileColour) => profile_colour(view, row),
+        Control::Custom(Custom::SecureDns) => super::secure_dns::section(view, row),
         Control::Custom(Custom::Containers) => crate::settings::containers::section(view, row),
         Control::Custom(Custom::TabIndicator) => tab_indicator(view, row),
         Control::Custom(Custom::TabLayout) => tab_layout(view, row),
         Control::Custom(Custom::AfterClosing) => after_closing(view, row),
         Control::Custom(Custom::TabStripMode) => tab_strip_mode(view, row),
         Control::Custom(Custom::CommandBarPlacement) => command_bar_placement(view, row),
-        Control::Custom(Custom::ShortcutList) => shortcut_list(view),
+        Control::Custom(Custom::ShortcutList) => shortcut_list(view, row),
         Control::Custom(Custom::PluginList) => plugin_list(view, row),
         Control::Custom(Custom::AppIcon) => app_icon_picker(view, row),
         _ => inline_row(view, row),
@@ -3418,14 +3380,21 @@ pub fn clean_up_sheet(view: &SettingsWindowView, unit: &'static str, invalid: bo
                         .debug_selector(|| "clean-up-amount".into())
                         .w(px(80.)),
                 )
-                .child(popup(view, "cleanUpUnit", unit_label, 110., false, units)),
+                .child(popup(
+                    view,
+                    ("cleanUpUnit", "Time unit"),
+                    unit_label,
+                    110.,
+                    false,
+                    units,
+                )),
         )
         .when(invalid, |this| {
-            this.child(
-                crate::primitives::sheets::sheet_note(p.destructive)
-                    .debug_selector(|| "clean-up-invalid".into())
-                    .child(crate::i18n::t("Enter a number above zero, up to 365 days.")),
-            )
+            this.child(crate::primitives::sheets::sheet_message(
+                p.destructive,
+                "clean-up-invalid",
+                crate::i18n::t("Enter a number above zero, up to 365 days."),
+            ))
         })
         .child(dialog_actions(
             None,
@@ -3478,8 +3447,9 @@ fn draws_own_header(row: &Row) -> bool {
 }
 
 pub fn shown_rows(view: &SettingsWindowView, pane: Pane) -> Vec<&'static Row> {
+    let system = view.rows_system();
     rows_for(pane)
-        .filter(|row| row.shown_in(&view.state.settings, &view.system))
+        .filter(|row| row.shown_in(&view.state.settings, &system))
         .collect()
 }
 
@@ -3487,7 +3457,7 @@ pub fn plan(settings: &Settings, system: &rows::System, pane: Pane) -> Vec<Plann
     page_plan(settings, system, pane, None)
 }
 
-fn page_plan(
+pub(super) fn page_plan(
     settings: &Settings,
     system: &rows::System,
     pane: Pane,
@@ -3609,11 +3579,7 @@ pub(super) fn page_blocks(
     }
     let p = view.look.p;
     let gap = |spaced: bool| px(if spaced { space::XXL } else { 0. });
-    let blocks = match page {
-        None => plan(&view.state.settings, &view.system, pane),
-        Some(_) => page_plan(&view.state.settings, &view.system, pane, page),
-    };
-    blocks
+    page_plan(&view.state.settings, &view.rows_system(), pane, page)
         .into_iter()
         .map(|planned| match planned {
             Planned::Links(pages) => Block {
@@ -3637,7 +3603,7 @@ pub(super) fn page_blocks(
                                     .title(destination.title())
                                     .when(destination == Preferences::Search, |row| {
                                         row.child(row_description(
-                                            view.state.default_search_engine().name,
+                                            search_engine::default_engine(view).name,
                                             &p,
                                         ))
                                     })
@@ -3681,13 +3647,8 @@ pub(super) fn page_blocks(
                                     );
                                 }
                                 if row.id == "profiles.shareTopApps" {
-                                    let entries =
-                                        crate::settings::profiles::share_top_apps_rows(view);
-                                    if entries.is_empty() {
-                                        return entries;
-                                    }
                                     return std::iter::once(inline_row(view, row))
-                                        .chain(entries)
+                                        .chain(crate::settings::profiles::share_top_apps_rows(view))
                                         .collect();
                                 }
                                 let mut shown = vec![inline_row(view, row)];
@@ -3771,7 +3732,7 @@ pub(crate) fn key_hit_list(view: &SettingsWindowView) -> Rc<Listed<KeyHit>> {
 const RESULT_ROW_ESTIMATE: f32 = 38.0;
 
 fn resolve_key_hits(view: &SettingsWindowView) -> Vec<KeyHit> {
-    let platform = Platform::current();
+    let platform = PlatformProfile::current().platform;
     let Some(combo) = ardia_state::shortcuts::Shortcut::parse_search(&view.query, platform) else {
         return Vec::new();
     };
@@ -3783,7 +3744,7 @@ fn resolve_key_hits(view: &SettingsWindowView) -> Vec<KeyHit> {
     );
     let keys = combo.format(platform);
     let paths = menu_paths();
-    command_rows()
+    command_rows(platform)
         .chain(expanded_rows(&view.state))
         .map(|(_, id, title)| (id, title))
         .filter(|(id, _)| {
@@ -3818,7 +3779,7 @@ pub(crate) fn result_list(view: &SettingsWindowView) -> Rc<Listed<&'static Row>>
         (
             view.query.clone(),
             SameArc(view.state.settings.clone()),
-            view.system,
+            view.rows_system(),
         ),
         |(query, settings, system)| {
             Listed::new(
@@ -3952,7 +3913,7 @@ fn interface_size(view: &SettingsWindowView) -> AnyElement {
                             crate::primitives::icons::Icon::Undo,
                             &p,
                         )
-                        .size(ardia_theme::tokens::icon_button::M)
+                        .size(ardia_theme::tokens::icon_button::S)
                         .tooltip("Back to 100%", &p)
                         .on_click(view.emit.click(set("interfaceScale", 1.0))),
                     ),
@@ -3962,10 +3923,10 @@ fn interface_size(view: &SettingsWindowView) -> AnyElement {
             div().debug_selector(|| "interface-size".into()).child(
                 crate::primitives::controls::PopUp::new(
                     "interface-size",
+                    "Interface size",
                     format!("{percent}%"),
                     &p,
                 )
-                .label("Interface size")
                 .min_width(90.)
                 .native(true)
                 .on_popup(pop_up_menu::popup_opener(
@@ -4032,7 +3993,9 @@ fn sidebar_text_size(view: &SettingsWindowView, row: &'static Row) -> AnyElement
     let p = view.look.p;
     let size = view.state.settings.sidebar_text_size;
     let emit = view.emit.clone();
-    let steps = u32::from(SidebarTextSize::MAX_POINTS - SidebarTextSize::MIN_POINTS);
+    let (smallest, largest) = (SidebarTextSize::MIN_POINTS, SidebarTextSize::MAX_POINTS);
+    let steps = u32::from(largest - smallest);
+    let points = Scale::new(smallest.into(), largest.into(), " pt");
     let items = SidebarTextSize::all()
         .map(|choice| PopupItem {
             value: Some(SharedString::from(choice.pt().to_string())),
@@ -4064,18 +4027,19 @@ fn sidebar_text_size(view: &SettingsWindowView, row: &'static Row) -> AnyElement
         .child(
             div()
                 .debug_selector(|| "slider:sidebarTextSize".into())
-                .w(px(120.))
-                .px(px(7.))
                 .child(
-                    Slider::new("slider:sidebarTextSize", size.fraction(), &p)
-                        .steps(steps)
-                        .keyboard("Sidebar text size", format!("{} pt", size.pt()))
-                        .on_change(move |fraction, window, cx| {
-                            let next = SidebarTextSize::at_fraction(fraction);
-                            if next != size {
-                                emit.send(set_sidebar_text_size(next), window, cx);
-                            }
-                        }),
+                    crate::primitives::controls::slider_well("sidebarTextSize").child(
+                        Slider::new("slider:sidebarTextSize", size.fraction(), &p)
+                            .contained()
+                            .steps(steps)
+                            .keyboard("Sidebar text size", points)
+                            .on_change(move |fraction, window, cx| {
+                                let next = SidebarTextSize::at_fraction(fraction);
+                                if next != size {
+                                    emit.send(set_sidebar_text_size(next), window, cx);
+                                }
+                            }),
+                    ),
                 ),
         )
         .child(popup_sized(
@@ -4096,6 +4060,32 @@ pub fn sync_section(view: &SettingsWindowView) -> AnyElement {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn caption_preview_matches_native_video_colors_at_every_opacity() {
+        use crate::primitives::theme_bridge::theme_color;
+
+        for opacity in 0..=100 {
+            let (text, backdrop) = super::caption_colors(opacity);
+            assert_eq!(text, gpui::white());
+            assert_eq!(backdrop, gpui::black().opacity(f32::from(opacity) / 100.));
+            for color in [gpui::white(), gpui::black(), gpui::transparent_black()] {
+                let scene = theme_color(super::caption_scene(color));
+                let visible = theme_color(backdrop).over(scene);
+                assert!(theme_color(text).contrast_ratio(visible) >= 4.5);
+            }
+        }
+    }
+
+    #[test]
+    fn shortcut_dividers_keep_their_full_alpha_in_high_contrast() {
+        let divider = gpui::black().opacity(ardia_theme::tokens::opacity::HALF);
+        assert_eq!(super::shortcut_divider(divider, true), divider);
+        assert_eq!(
+            super::shortcut_divider(divider, false),
+            divider.opacity(ardia_theme::tokens::opacity::MUTED)
+        );
+    }
+
     #[test]
     fn a_switch_names_its_shortcut_the_way_its_platform_writes_it() {
         use ardia_state::shortcuts::Platform;

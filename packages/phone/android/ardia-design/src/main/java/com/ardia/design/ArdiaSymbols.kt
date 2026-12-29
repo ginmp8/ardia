@@ -400,16 +400,7 @@ object ArdiaSymbols {
     val textformatSizeSmaller by lazy {
         symbol("textformat.size.smaller") { stroke { polyline(7.5f, 18f, 12f, 7f, 16.5f, 18f); line(9.2f, 14f, 14.8f, 14f) } }
     }
-    val eyes by lazy {
-        symbol("eyes") {
-            fill(evenOdd = true) {
-                ellipse(7.6f, 12f, 3.6f, 7f)
-                ellipse(16.4f, 12f, 3.6f, 7f)
-                ellipse(6.9f, 13f, 1.65f, 2.8f)
-                ellipse(15.7f, 13f, 1.65f, 2.8f)
-            }
-        }
-    }
+    val eyes by lazy { symbol("eyes") { fill(evenOdd = true) { svg(IncognitoEyes.OPEN) } } }
     val eyeglasses by lazy {
         symbol("eyeglasses") {
             stroke {
@@ -480,6 +471,19 @@ object ArdiaSymbols {
             group(rotate = -45f) { stroke { roundRect(3.6f, 9.2f, 9.8f, 5.6f, 2.8f); roundRect(10.6f, 9.2f, 9.8f, 5.6f, 2.8f) } }
         }
     }
+    val airplane: ImageVector get() = extraAirplane
+    val keyFill: ImageVector get() = extraKeyFill
+    val gearshapeFill: ImageVector get() = extraGearshapeFill
+    val circleLefthalfFilled: ImageVector get() = extraCircleLefthalfFilled
+    val squareFillOnSquareFill: ImageVector get() = extraSquareFillOnSquareFill
+    val stopCircleFill: ImageVector get() = extraStopCircleFill
+    val arrowTriangle2Circlepath: ImageVector get() = extraArrowTriangle2Circlepath
+    val camera: ImageVector get() = extraCamera
+    val printer: ImageVector get() = extraPrinter
+    val translate: ImageVector get() = extraTranslate
+    val appsIphoneBadgePlus: ImageVector get() = extraAppsIphoneBadgePlus
+    val desktopcomputer: ImageVector get() = extraDesktopcomputer
+    val eye: ImageVector get() = extraEye
 
     private val byName: Map<String, () -> ImageVector> = mapOf(
         "plus" to { plus },
@@ -578,7 +582,7 @@ object ArdiaSymbols {
         "arrow.up.left.and.arrow.down.right" to { arrowUpLeftAndArrowDownRight },
         "arrow.down.right.and.arrow.up.left" to { arrowDownRightAndArrowUpLeft },
         "pip.enter" to { pipEnter },
-    )
+    ) + extraSymbolsByName
 
     val names: Set<String> get() = byName.keys
 

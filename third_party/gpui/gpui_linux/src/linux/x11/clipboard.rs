@@ -19,7 +19,6 @@
 // https://freedesktop.org/wiki/ClipboardManager/
 
 use std::{
-    borrow::Cow,
     cell::RefCell,
     collections::{HashMap, hash_map::Entry},
     sync::{
@@ -34,7 +33,7 @@ use std::{
 use parking_lot::{Condvar, Mutex, MutexGuard, RwLock};
 use x11rb::{
     COPY_DEPTH_FROM_PARENT, COPY_FROM_PARENT, NONE,
-    connection::Connection,
+    connection::{Connection, RequestConnection},
     protocol::{
         Event,
         xproto::{
@@ -47,7 +46,8 @@ use x11rb::{
     wrapper::ConnectionExt as _,
 };
 
-use gpui::{ClipboardItem, Image, ImageFormat, hash};
+use crate::linux::platform::clipboard_image;
+use gpui::{ClipboardEntry, ClipboardItem, Image, ImageFormat, hash};
 use strum::IntoEnumIterator;
 
 type Result<T, E = Error> = std::result::Result<T, E>;
@@ -717,28 +717,23 @@ impl Inner {
         } else {
             log::trace!("Handling request for (probably) the clipboard contents.");
             let data = self.selection_of(selection).data.read();
-            if let Some(data_list) = &*data {
-                success = match data_list.iter().find(|d| d.format == event.target) {
-                    Some(data) => {
-                        self.server
-                            .conn
-                            .change_property8(
-                                PropMode::REPLACE,
-                                event.requestor,
-                                event.property,
-                                event.target,
-                                &data.bytes,
-                            )
-                            .map_err(into_unknown)?;
-                        self.server.conn.flush().map_err(into_unknown)?;
-                        true
-                    }
-                    None => false,
-                };
+            if let Some(data) = data
+                .as_ref()
+                .and_then(|items| items.iter().find(|d| d.format == event.target))
+                && property_fits(data.bytes.len(), self.server.conn.maximum_request_bytes())
+            {
+                self.server
+                    .conn
+                    .change_property8(
+                        PropMode::REPLACE,
+                        event.requestor,
+                        event.property,
+                        event.target,
+                        &data.bytes,
+                    )
+                    .map_err(into_unknown)?;
+                success = true;
             } else {
-                // This must mean that we lost ownership of the data
-                // since the other side requested the selection.
-                // Let's respond with the property set to none.
                 success = false;
             }
         }
@@ -832,6 +827,13 @@ impl Inner {
             "The handover was not finished and the condvar didn't time out, yet the condvar wait ended. This should be unreachable.",
         ))
     }
+}
+
+fn property_fits(bytes: usize, maximum_request_bytes: usize) -> bool {
+    const CHANGE_PROPERTY_WORDS: usize = 6;
+    let words = CHANGE_PROPERTY_WORDS + bytes.div_ceil(4);
+    let extended_length = usize::from(words > u16::MAX as usize);
+    u32::try_from(bytes).is_ok() && words + extended_length <= maximum_request_bytes / 4
 }
 
 fn serve_requests(context: Arc<Inner>) -> Result<(), Box<dyn std::error::Error>> {
@@ -981,17 +983,26 @@ impl Clipboard {
         Ok(Self { inner: ctx })
     }
 
-    pub(crate) fn set_text(
+    pub(crate) fn set(
         &self,
-        message: Cow<'_, str>,
+        mut item: ClipboardItem,
         selection: ClipboardKind,
         wait: WaitConfig,
-    ) -> Result<()> {
-        let data = vec![ClipboardData {
-            bytes: message.into_owned().into_bytes(),
-            format: self.inner.atoms.UTF8_STRING,
-        }];
-        self.inner.write(data, selection, wait)
+    ) -> Result<ClipboardItem> {
+        let text_format = self.inner.atoms.UTF8_STRING;
+        let data = clipboard_data(
+            &item,
+            selection,
+            |format| self.image_format_atom(format),
+            text_format,
+            self.inner.server.conn.maximum_request_bytes(),
+        )?;
+        if data.iter().all(|data| data.format == text_format) {
+            item.entries
+                .retain(|entry| !matches!(entry, ClipboardEntry::Image(_)));
+        }
+        self.inner.write(data, selection, wait)?;
+        Ok(item)
     }
 
     fn image_format_atom(&self, format: ImageFormat) -> Atom {
@@ -1006,21 +1017,6 @@ impl Clipboard {
             ImageFormat::Ico => self.inner.atoms.ICO__MIME,
             ImageFormat::Pnm => self.inner.atoms.PNM__MIME,
         }
-    }
-
-    #[allow(unused)]
-    pub(crate) fn set_image(
-        &self,
-        image: Image,
-        selection: ClipboardKind,
-        wait: WaitConfig,
-    ) -> Result<()> {
-        let format = self.image_format_atom(image.format);
-        let data = vec![ClipboardData {
-            bytes: image.bytes.clone(),
-            format: self.inner.atoms.PNG__MIME,
-        }];
-        self.inner.write(data, selection, wait)
     }
 
     pub(crate) fn get_any(&self, selection: ClipboardKind) -> Result<ClipboardItem> {
@@ -1283,5 +1279,222 @@ impl Error {
         Error::Unknown {
             description: message.into(),
         }
+    }
+}
+
+fn clipboard_data(
+    item: &ClipboardItem,
+    selection: ClipboardKind,
+    image_format_atom: impl Fn(ImageFormat) -> Atom,
+    text_format: Atom,
+    maximum_request_bytes: usize,
+) -> Result<Vec<ClipboardData>> {
+    let mut data = Vec::new();
+    let text = item.text();
+    if let ClipboardKind::Clipboard = selection
+        && let Some(image) = clipboard_image(item)
+    {
+        let mut bytes = Vec::new();
+        let room = if property_fits(image.bytes.len(), maximum_request_bytes) {
+            let reserved = bytes.try_reserve_exact(image.bytes.len());
+            reserved.map_err(|error| error.to_string())
+        } else {
+            Err("the X server can't hand over an image this large".to_owned())
+        };
+        match room {
+            Err(error) if text.is_none() => return Err(Error::unknown(error)),
+            Err(error) => log::warn!("Copied the text without its image: {error}"),
+            Ok(()) => {
+                bytes.extend_from_slice(&image.bytes);
+                let format = image_format_atom(image.format);
+                data.push(ClipboardData { bytes, format });
+            }
+        }
+    }
+    if text.is_some() || data.is_empty() {
+        data.push(ClipboardData {
+            bytes: text.unwrap_or_default().into_bytes(),
+            format: text_format,
+        });
+    }
+    Ok(data)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        io::{BufRead, BufReader},
+        process::{Command, Stdio},
+        sync::Arc,
+    };
+
+    use super::{
+        Clipboard, ClipboardData, ClipboardKind, Error, Inner, WaitConfig, XContext,
+        clipboard_data, serve_requests,
+    };
+    use gpui::{ClipboardItem, Image, ImageFormat};
+    use x11rb::{
+        connection::{Connection, RequestConnection},
+        protocol::xproto::{Atom, ConnectionExt as _},
+        wrapper::ConnectionExt as _,
+    };
+
+    const PNG: Atom = 10;
+    const JPEG: Atom = 11;
+    const UTF8: Atom = 20;
+
+    fn offered(item: &ClipboardItem, selection: ClipboardKind) -> Vec<(Atom, Vec<u8>)> {
+        let image_format_atom = |format| match format {
+            ImageFormat::Png => PNG,
+            _ => JPEG,
+        };
+        clipboard_data(item, selection, image_format_atom, UTF8, usize::MAX)
+            .unwrap()
+            .into_iter()
+            .map(|data| (data.format, data.bytes))
+            .collect()
+    }
+
+    #[test]
+    fn an_oversized_image_keeps_both_selections_alive() {
+        let mut xvfb = Command::new("Xvfb")
+            .args(["-displayfd", "1", "-nolisten", "tcp"])
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let output = xvfb.stdout.take().unwrap();
+        let _cleanup = gpui_util::defer(move || {
+            let _ = xvfb.kill();
+            let _ = xvfb.wait();
+        });
+        let number = BufReader::new(output).lines().next().unwrap().unwrap();
+        let display = format!(":{number}");
+        let owner = Arc::new(Inner::new(&display).unwrap());
+        let reader = XContext::new(&display).unwrap();
+        let server = owner.clone();
+        let worker = std::thread::spawn(move || serve_requests(server).unwrap());
+        let transfer = |selection, format, bytes| {
+            owner
+                .write(
+                    vec![ClipboardData { format, bytes }],
+                    selection,
+                    WaitConfig::None,
+                )
+                .unwrap();
+            owner.server.conn.sync().unwrap();
+            owner.read_single(&reader, selection, format)
+        };
+        let oversized = vec![0; owner.server.conn.maximum_request_bytes()];
+        assert!(matches!(
+            transfer(ClipboardKind::Clipboard, owner.atoms.PNG__MIME, oversized),
+            Err(Error::ContentNotAvailable)
+        ));
+        for selection in [ClipboardKind::Clipboard, ClipboardKind::Primary] {
+            let text = transfer(selection, owner.atoms.UTF8_STRING, b"next".to_vec()).unwrap();
+            assert_eq!(text.bytes, b"next");
+        }
+        let clipboard = std::mem::ManuallyDrop::new(Clipboard {
+            inner: owner.clone(),
+        });
+        let offers = |item: &ClipboardItem, format| {
+            let cached = clipboard.set(item.clone(), ClipboardKind::Clipboard, WaitConfig::None)?;
+            owner.server.conn.sync().unwrap();
+            let read = owner.read_single(&reader, ClipboardKind::Clipboard, format)?;
+            Ok::<_, Error>((cached, read.bytes))
+        };
+        let largest = owner.server.conn.maximum_request_bytes() - 28;
+        let picture = |bytes| Image::from_bytes(ImageFormat::Png, vec![0; bytes]);
+        let whole = ClipboardItem::new_image(&picture(largest));
+        let (cached, bytes) = offers(&whole, owner.atoms.PNG__MIME).unwrap();
+        assert!(cached == whole && bytes.len() == largest);
+        let mixed = ClipboardItem {
+            entries: vec![picture(largest + 1).into(), "beside it".to_owned().into()],
+        };
+        let (cached, bytes) = offers(&mixed, owner.atoms.UTF8_STRING).unwrap();
+        assert_eq!(bytes, b"beside it");
+        assert!(cached == ClipboardItem::new_string("beside it".into()));
+        let alone = ClipboardItem::new_image(&picture(largest + 1));
+        assert!(offers(&alone, owner.atoms.PNG__MIME).is_err());
+        let kept = owner.read_single(&reader, ClipboardKind::Clipboard, owner.atoms.UTF8_STRING);
+        assert_eq!(kept.unwrap().bytes, b"beside it", "nothing was replaced");
+        owner
+            .server
+            .conn
+            .destroy_window(owner.server.win_id)
+            .unwrap();
+        owner.server.conn.flush().unwrap();
+        worker.join().unwrap();
+        drop(std::mem::ManuallyDrop::into_inner(clipboard));
+        assert_eq!(Arc::strong_count(&owner), 1, "the connection closes");
+    }
+
+    #[test]
+    fn an_image_is_offered_in_its_own_format_and_text_as_text() {
+        let png = Image::from_bytes(ImageFormat::Png, vec![1, 2, 3]);
+        let jpeg = Image::from_bytes(ImageFormat::Jpeg, vec![4, 5]);
+        let text = ClipboardItem::new_string("hello".into());
+        let mixed = ClipboardItem {
+            entries: vec![png.clone().into(), "hello".to_owned().into()],
+        };
+        assert_eq!(
+            offered(&ClipboardItem::new_image(&png), ClipboardKind::Clipboard),
+            [(PNG, vec![1, 2, 3])]
+        );
+        assert_eq!(
+            offered(&ClipboardItem::new_image(&jpeg), ClipboardKind::Clipboard),
+            [(JPEG, vec![4, 5])]
+        );
+        assert_eq!(
+            offered(&mixed, ClipboardKind::Clipboard),
+            [(PNG, vec![1, 2, 3]), (UTF8, b"hello".to_vec())]
+        );
+        assert_eq!(
+            offered(&text, ClipboardKind::Clipboard),
+            [(UTF8, b"hello".to_vec())]
+        );
+        assert_eq!(
+            offered(&ClipboardItem::new_image(&png), ClipboardKind::Primary),
+            [(UTF8, Vec::new())]
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn an_image_without_memory_for_its_copy_is_refused_or_left_out() {
+        const CHILD: &str = "GPUI_TEST_X11_CLIPBOARD_MEMORY";
+        if std::env::var_os(CHILD).is_none() {
+            let name = std::thread::current().name().unwrap().to_owned();
+            let ran = Command::new(std::env::current_exe().unwrap())
+                .args([&name, "--exact", "--test-threads=1"])
+                .env(CHILD, "1")
+                .output()
+                .unwrap();
+            let out = String::from_utf8_lossy(&ran.stdout);
+            assert!(ran.status.success(), "{}: {out}", ran.status);
+            assert!(out.contains("1 passed"), "{out}");
+            return;
+        }
+        let png = Image::from_bytes(ImageFormat::Png, vec![1; 256 << 20]);
+        let alone = ClipboardItem::new_image(&png);
+        let mixed = ClipboardItem {
+            entries: vec![png.into(), "hello".to_owned().into()],
+        };
+        let sizes = std::fs::read_to_string("/proc/self/statm").unwrap();
+        let pages: u64 = sizes.split(' ').next().unwrap().parse().unwrap();
+        let page = unsafe { libc::sysconf(libc::_SC_PAGESIZE) } as u64;
+        let mut little = libc::rlimit {
+            rlim_cur: 0,
+            rlim_max: 0,
+        };
+        assert_eq!(unsafe { libc::getrlimit(libc::RLIMIT_AS, &mut little) }, 0);
+        little.rlim_cur = (pages * page + (128 << 20)) as libc::rlim_t;
+        assert_eq!(unsafe { libc::setrlimit(libc::RLIMIT_AS, &little) }, 0);
+        let kind = ClipboardKind::Clipboard;
+        let data = |item| clipboard_data(item, kind, |_| PNG, UTF8, usize::MAX);
+        assert!(data(&alone).is_err());
+        assert_eq!(
+            offered(&mixed, ClipboardKind::Clipboard),
+            [(UTF8, b"hello".to_vec())]
+        );
     }
 }

@@ -4,7 +4,7 @@ use std::sync::Arc;
 use gpui::{Image, ImageFormat, TestAppContext, px, size};
 
 use super::a11y_scenes::frames;
-use super::support::{Browser, InWindow, hover};
+use super::support::{Browser, InWindow, SteppedClock, hover};
 use crate::mock::HostCall;
 use crate::window::page_overlays::{ControlCaller, ProgramControl};
 
@@ -19,6 +19,7 @@ fn valid_icon_png() -> Arc<Image> {
 
 #[gpui::test]
 fn control_pill_renders_app_icon_and_handles_stop_and_hide(cx: &mut TestAppContext) {
+    let _clock = SteppedClock::start();
     let browser = Browser::open_with(cx, |host| {
         host.stage(|staged| {
             staged
@@ -30,8 +31,10 @@ fn control_pill_renders_app_icon_and_handles_stop_and_hide(cx: &mut TestAppConte
                 caller: Some(ControlCaller {
                     name: "Claude Code".into(),
                     app: Some("/Applications/Claude.app".into()),
+                    title: None,
                 }),
                 hidden: false,
+                off: false,
             });
         });
     });
@@ -81,6 +84,7 @@ fn control_pill_renders_app_icon_and_handles_stop_and_hide(cx: &mut TestAppConte
 
 #[gpui::test]
 fn control_pill_is_only_an_icon_stop_and_hide_whatever_the_caller_name(cx: &mut TestAppContext) {
+    let _clock = SteppedClock::start();
     let browser = Browser::open_with(cx, |host| {
         host.stage(|staged| {
             staged.program_control = Some(ProgramControl {
@@ -90,8 +94,10 @@ fn control_pill_is_only_an_icon_stop_and_hide_whatever_the_caller_name(cx: &mut 
                     name: "Very Long Autonomous Browser Automation Agent Name That Exceeds Width"
                         .into(),
                     app: None,
+                    title: Some("Verify checkout totals across staging tabs".into()),
                 }),
                 hidden: false,
+                off: false,
             });
         });
     });
@@ -126,6 +132,7 @@ fn control_pill_is_only_an_icon_stop_and_hide_whatever_the_caller_name(cx: &mut 
 
 #[gpui::test]
 fn control_pill_disables_hide_button_while_fading_out(cx: &mut TestAppContext) {
+    let _clock = SteppedClock::start();
     let browser = Browser::open_with(cx, |host| {
         host.stage(|staged| {
             staged.program_control = Some(ProgramControl {
@@ -134,8 +141,10 @@ fn control_pill_disables_hide_button_while_fading_out(cx: &mut TestAppContext) {
                 caller: Some(ControlCaller {
                     name: "Codex".into(),
                     app: None,
+                    title: None,
                 }),
                 hidden: false,
+                off: false,
             });
         });
     });
@@ -162,8 +171,10 @@ fn control_pill_disables_hide_button_while_fading_out(cx: &mut TestAppContext) {
             caller: Some(ControlCaller {
                 name: "Codex".into(),
                 app: None,
+                title: None,
             }),
             hidden: true,
+            off: false,
         });
     });
     let fading_disabled = cx.in_window(browser.handle.into(), |_, window, cx| {
@@ -182,6 +193,7 @@ fn control_pill_disables_hide_button_while_fading_out(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn control_pill_stays_visible_during_disconnect_hold(cx: &mut TestAppContext) {
+    let _clock = SteppedClock::start();
     let browser = Browser::open_with(cx, |host| {
         host.stage(|staged| {
             staged.program_control = Some(ProgramControl {
@@ -190,8 +202,10 @@ fn control_pill_stays_visible_during_disconnect_hold(cx: &mut TestAppContext) {
                 caller: Some(ControlCaller {
                     name: "Codex".into(),
                     app: None,
+                    title: None,
                 }),
                 hidden: false,
+                off: false,
             });
         });
     });
@@ -205,8 +219,10 @@ fn control_pill_stays_visible_during_disconnect_hold(cx: &mut TestAppContext) {
             caller: Some(ControlCaller {
                 name: "Codex".into(),
                 app: None,
+                title: None,
             }),
             hidden: false,
+            off: false,
         });
     });
     frames(&browser, cx, 100);
@@ -215,6 +231,7 @@ fn control_pill_stays_visible_during_disconnect_hold(cx: &mut TestAppContext) {
 
 #[gpui::test]
 fn the_hide_button_slides_out_past_stop_while_the_pointer_is_on_the_pill(cx: &mut TestAppContext) {
+    let _clock = SteppedClock::start();
     let browser = Browser::open_with(cx, |host| {
         host.stage(|staged| {
             staged.program_control = Some(ProgramControl {
@@ -223,8 +240,10 @@ fn the_hide_button_slides_out_past_stop_while_the_pointer_is_on_the_pill(cx: &mu
                 caller: Some(ControlCaller {
                     name: "Codex".into(),
                     app: None,
+                    title: None,
                 }),
                 hidden: false,
+                off: false,
             });
         });
     });
@@ -272,4 +291,98 @@ fn the_hide_button_slides_out_past_stop_while_the_pointer_is_on_the_pill(cx: &mu
             .iter()
             .any(|call| matches!(call, HostCall::StopProgramControl))
     );
+}
+
+fn used_by_codex() -> ProgramControl {
+    ProgramControl {
+        connected: true,
+        runs: 1,
+        caller: Some(ControlCaller {
+            name: "Codex".into(),
+            app: None,
+            title: None,
+        }),
+        hidden: false,
+        off: false,
+    }
+}
+
+fn with_the_pill(cx: &mut TestAppContext) -> Browser {
+    let browser = Browser::open_with(cx, |host| {
+        host.stage(|staged| staged.program_control = Some(used_by_codex()));
+    });
+    frames(&browser, cx, 400);
+    browser
+}
+
+fn presses(browser: &Browser, wanted: fn(&HostCall) -> bool) -> usize {
+    browser
+        .host
+        .calls()
+        .iter()
+        .filter(|call| wanted(call))
+        .count()
+}
+
+fn stops(browser: &Browser) -> usize {
+    presses(browser, |call| matches!(call, HostCall::StopProgramControl))
+}
+
+fn hides(browser: &Browser) -> usize {
+    presses(browser, |call| matches!(call, HostCall::DismissControlPill))
+}
+
+#[gpui::test]
+fn pressing_hide_never_stops_control_at_any_point_of_its_slide(cx: &mut TestAppContext) {
+    let _clock = SteppedClock::start();
+    let mut pressed = 0;
+    for wait in (0..=300).step_by(20) {
+        let browser = with_the_pill(cx);
+        let stop = browser.drawn(cx, "control-pill-stop");
+        hover(&mut browser.visual(cx), stop.center());
+        frames(&browser, cx, wait);
+        let hide = browser.drawn(cx, "control-pill-hide");
+        for share in [0.05, 0.5, 0.95] {
+            let at = gpui::point(hide.left() + hide.size.width * share, hide.center().y);
+            browser
+                .visual(cx)
+                .simulate_click(at, gpui::Modifiers::default());
+            assert_eq!(stops(&browser), 0, "{wait} ms into the slide, at {share}");
+        }
+        pressed += hides(&browser);
+    }
+    assert!(pressed > 0, "the button was never hit");
+}
+
+#[gpui::test]
+fn stop_takes_the_pill_away_at_once(cx: &mut TestAppContext) {
+    let _clock = SteppedClock::start();
+    let browser = with_the_pill(cx);
+    let stop = browser.drawn(cx, "control-pill-stop").center();
+    hover(&mut browser.visual(cx), stop);
+    frames(&browser, cx, 300);
+    let hide = browser.drawn(cx, "control-pill-hide").center();
+    browser.click(cx, "control-pill-stop");
+    assert_eq!(stops(&browser), 1);
+    browser.host.stage(|staged| {
+        staged.program_control = Some(ProgramControl {
+            connected: false,
+            off: true,
+            ..used_by_codex()
+        });
+    });
+    frames(&browser, cx, 0);
+    assert!(
+        browser.bounds(cx, "control-pill").is_some(),
+        "the pill went without a fade"
+    );
+    for at in [stop, hide] {
+        browser
+            .visual(cx)
+            .simulate_click(at, gpui::Modifiers::default());
+    }
+    assert_eq!(stops(&browser), 1, "Stop still worked in the fade");
+    assert_eq!(hides(&browser), 0, "Hide still worked in the fade");
+    frames(&browser, cx, 300);
+    assert!(browser.bounds(cx, "control-pill").is_none());
 }

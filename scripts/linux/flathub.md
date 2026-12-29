@@ -83,6 +83,7 @@ tarball, .deb, .rpm, AppImage and this Flatpak. Everything in it is free softwar
 - `--talk-name=org.freedesktop.FileManager1`: Show in Folder for downloads.
 - `--talk-name=org.freedesktop.ScreenSaver`: keep the screen awake during video playback.
 - `--system-talk-name=org.freedesktop.UPower`: battery state for Memory Saver and power-aware throttling.
+- `--system-talk-name=org.freedesktop.GeoClue2`: the position of a site the user allows to see their location.
 - `--own-name=org.mpris.MediaPlayer2.chromium.*`: Chromium registers its media session as
   `org.mpris.MediaPlayer2.chromium.instance<pid>`. The name is fixed in Chromium, not derived from the app id, so the
   default `org.mpris.MediaPlayer2.dev.ardia.Ardia.*` grant doesn't cover it. org.chromium.Chromium holds the same
@@ -182,7 +183,7 @@ feature completeness.
   reviewers question for any app, so it should stay out of the submission. It is not quick: it needs a wrapper per
   host or the WebExtensions portal, which isn't in xdg-desktop-portal yet.
 - **#3643, default browser.** Not a blocker. The quick, isolated part is UI only: inside a Flatpak (the desktop app
-  already reads `FLATPAK_ID` in `crates/ardia-app/src/system_setup.rs` to resolve its desktop ID), Settings could
+  already reads `FLATPAK_ID` in `crates/ardia-app/src/system_setup/linux.rs` to resolve its desktop ID), Settings could
   replace Set Ardia as Default with a line pointing at the desktop's default-apps settings instead of calling
   `xdg-settings` from inside the sandbox. Reporting whether Ardia is the default from inside the sandbox needs a
   host-side mechanism or portal.
@@ -216,5 +217,5 @@ scripts/linux/flatpak-install-test.sh flathub-submission/ardia.flatpak
 ```
 
 The only remaining note is appstream's pedantic `cid-contains-uppercase-letter`: the id is `dev.ardia.Ardia`, as
-Flathub's own naming rules allow, and Flathub ignores pedantic notes. The Linux workflow's `gpui-x64` job lints the
-manifest with the same image (pinned by digest) and validates the metainfo offline on every full run.
+Flathub's own naming rules allow, and Flathub ignores pedantic notes. The Linux workflow's `gpui-install` and `release-packages-x64` jobs lint the
+manifest with the same image (pinned by digest) and validate the metainfo offline on every full run.

@@ -1,6 +1,6 @@
-#![cfg(any(target_os = "linux", target_os = "windows", test))]
-
-use super::{DownloadThrottle, Duration, Instant, SwitchEvent, UpdateChannel};
+use crate::updater_progress::{DownloadThrottle, SwitchEvent};
+use ardia_ui::host::UpdateChannel;
+use std::time::{Duration, Instant};
 
 pub(crate) fn later_on(
     coordinator: &std::sync::Weak<crate::coordinator::AppCoordinator>,
@@ -101,12 +101,6 @@ pub(crate) fn note_desktop_ready(channel: UpdateChannel, version: &str, session:
         version: Some(crate::updater::display_version(version)),
     });
     crate::updater::note_later(SwitchEvent::finished(false, Some(session)));
-}
-
-pub(crate) fn retire_desktop_ready() {
-    crate::updater::note_later(SwitchEvent::RetireReady);
-    crate::updater::settle_now();
-    crate::updater::notify_updates();
 }
 
 #[derive(Clone, Copy, Debug)]

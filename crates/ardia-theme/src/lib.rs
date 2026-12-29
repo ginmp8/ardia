@@ -3,11 +3,13 @@
 pub mod color;
 pub mod dev_tokens;
 pub mod favicon_lift;
+pub mod fit;
 pub mod grain;
 pub mod icon_theme;
 pub mod json;
 pub mod layout;
 pub mod motion;
+mod platform;
 pub mod plugin_overlay;
 pub mod plugin_style;
 pub mod profile_theme;
@@ -18,7 +20,7 @@ pub mod tokens;
 mod window_treatment;
 pub mod winter_icon;
 
-pub use color::{ColorSpace, Hsl, Oklab, RgbaColor};
+pub use color::{Hsl, Oklab, RgbaColor};
 pub use favicon_lift::{FaviconLift, FaviconTone, favicon_lift, favicon_tone};
 pub use grain::{GrainTexture, GrainTile};
 pub use icon_theme::{

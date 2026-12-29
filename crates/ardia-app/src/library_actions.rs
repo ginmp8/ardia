@@ -2,9 +2,6 @@ mod browsing_data;
 mod dialogs;
 mod file_icons;
 
-#[cfg(not(any(unix, windows)))]
-#[path = "library_actions/fallback.rs"]
-mod files;
 #[cfg(unix)]
 #[path = "library_actions/unix.rs"]
 mod files;
@@ -12,9 +9,6 @@ mod files;
 #[path = "library_actions/windows.rs"]
 mod files;
 
-pub use browsing_data::browsing_data_kinds;
-#[cfg(target_os = "macos")]
-pub(crate) use dialogs::sheet_parent;
 pub use file_icons::*;
 pub(crate) use files::exclusive_rename_path;
 use files::{identity_without_following, open_without_following, regular_file_identity};
@@ -22,6 +16,7 @@ use files::{identity_without_following, open_without_following, regular_file_ide
 use std::sync::Arc;
 
 use ardia_state::downloads::{Download, DownloadState, FileIdentity, TrashRequest};
+use ardia_state::platform::PlatformProfile;
 use futures::channel::oneshot;
 
 use crate::coordinator::AppCoordinator;
@@ -169,6 +164,7 @@ pub fn is_archive(path: &str) -> bool {
 
 pub fn open_download_with<Opening, Open, Reveal>(
     path: &str,
+    unpacks_unseen: bool,
     open: Open,
     reveal: Reveal,
 ) -> impl std::future::Future<Output = bool> + use<Opening, Open, Reveal>
@@ -177,7 +173,8 @@ where
     Open: FnOnce(&str) -> Opening,
     Reveal: FnOnce(&str),
 {
-    let archive = is_archive(path).then(|| (path.to_owned(), crate::counted::token()));
+    let archive =
+        (unpacks_unseen && is_archive(path)).then(|| (path.to_owned(), crate::counted::token()));
     let opening = open(path);
     async move {
         if !opening.await {
@@ -217,9 +214,16 @@ impl AppCoordinator {
     }
 
     pub fn open_download_file(&self, path: &str) -> oneshot::Receiver<bool> {
-        let opening = open_download_with(path, crate::native_ui::open_file_path, |path| {
-            crate::native_ui::reveal_path(path);
-        });
+        let opening = open_download_with(
+            path,
+            PlatformProfile::current()
+                .capabilities
+                .unpacks_archives_unseen(),
+            crate::native_ui::open_file_path,
+            |path| {
+                crate::native_ui::reveal_path(path);
+            },
+        );
         let (answer, reply) = oneshot::channel();
         self.spawn_under(crate::counted::token(), async move {
             let _ = answer.send(opening.await);
@@ -263,8 +267,8 @@ impl AppCoordinator {
         self.bridge.lock().open_when_done.contains(id)
     }
 
-    pub(crate) fn open_if_done(&self, download: &Download) {
-        note_download_flow(download);
+    pub(crate) fn open_if_done(&self, download: &Download, new_live: bool) {
+        note_download_flow(download, new_live);
         if download.state == DownloadState::Downloading {
             return;
         }
@@ -325,16 +329,22 @@ impl FollowUp {
     }
 }
 
-static FOLLOW_UPS: crate::control_scope::PerScope<Vec<FollowUp>> =
-    crate::control_scope::PerScope::new();
+static FOLLOW_UPS: crate::control_scope::PerScope<
+    ardia_engine::recent::Ring<FollowUp, MAX_FOLLOW_UPS>,
+> = crate::control_scope::PerScope::new();
 static FOLLOW_UPS_SETTLE_ON_TAKE: std::sync::Once = std::sync::Once::new();
 
 fn due_follow_ups(now: f64) -> Vec<FollowUp> {
     FOLLOW_UPS.with(|follow_ups| {
-        let (due, waiting) = std::mem::take(follow_ups)
-            .into_iter()
-            .partition(|follow_up| now >= follow_up.until);
-        *follow_ups = waiting;
+        let mut due = Vec::new();
+        for _ in 0..follow_ups.len() {
+            let item = follow_ups.pop_front().unwrap();
+            if now >= item.until {
+                due.push(item);
+            } else {
+                follow_ups.push(item);
+            }
+        }
         due
     })
 }
@@ -381,9 +391,6 @@ pub(crate) fn note_multiple_downloads_allowed() {
         });
     });
     FOLLOW_UPS.with(|follow_ups| {
-        while follow_ups.len() >= MAX_FOLLOW_UPS {
-            follow_ups.remove(0);
-        }
         follow_ups.push(FollowUp {
             until: now + FOLLOW_UP_MS,
             started: 0,
@@ -394,7 +401,7 @@ pub(crate) fn note_multiple_downloads_allowed() {
 
 fn note_follow_up_start() {
     FOLLOW_UPS.with(|follow_ups| {
-        if let Some(newest) = follow_ups.last_mut()
+        if let Some(newest) = follow_ups.back_mut()
             && ardia_telemetry::still_valid(newest.consent.as_ref())
         {
             newest.started += 1;
@@ -419,7 +426,27 @@ pub(crate) fn note_download_progress(shown: Option<&Download>, listed: Option<&D
     }
 }
 
-fn note_download_flow(download: &Download) {
+fn note_download_failure(download: &Download) {
+    use ardia_telemetry::counts::count;
+    count("downloads_failed");
+    if let Some(reason) = download.failure_reason {
+        use ardia_state::downloads::DownloadFailureReason::*;
+        count(match reason {
+            AccessDenied => "download_failed_access_denied",
+            DiskFull => "download_failed_disk_full",
+            PathTooLong => "download_failed_path_too_long",
+            InvalidPath => "download_failed_invalid_path",
+            FileTooLarge => "download_failed_file_too_large",
+            File => "download_failed_file",
+            Blocked => "download_failed_blocked",
+            Network => "download_failed_network",
+            Server => "download_failed_server",
+            Transient => "download_failed_transient",
+        });
+    }
+}
+
+fn note_download_flow(download: &Download, new_live: bool) {
     use ardia_telemetry::counts::count;
     let now = ardia_state::store::now_ms() as f64;
     settle_follow_ups(now);
@@ -427,6 +454,9 @@ fn note_download_flow(download: &Download) {
     let flows = flows.get_or_insert_with(std::collections::HashMap::new);
     let id = download.id.as_str();
     let Some(before) = flows.get_mut(id) else {
+        if new_live && download.state == DownloadState::Failed {
+            note_download_failure(download);
+        }
         if download.state != DownloadState::Downloading {
             return;
         }
@@ -458,7 +488,7 @@ fn note_download_flow(download: &Download) {
         DownloadState::Downloading => return,
         DownloadState::Failed => {
             before.interrupted = true;
-            count("downloads_failed");
+            note_download_failure(download);
             return;
         }
         _ => {}
@@ -483,5 +513,7 @@ fn note_download_flow(download: &Download) {
     }
 }
 
+#[cfg(test)]
+mod clear_range_tests;
 #[cfg(test)]
 mod tests;

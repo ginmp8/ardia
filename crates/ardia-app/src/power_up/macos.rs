@@ -2,7 +2,20 @@ use std::sync::Arc;
 #[cfg(test)]
 use std::time::Instant;
 
-use super::{Clip, PowerUpRequest, metal};
+use super::*;
+
+#[path = "metal.rs"]
+mod metal;
+
+#[cfg(test)]
+#[path = "tests/glow_pixels.rs"]
+mod glow_pixels;
+#[cfg(test)]
+#[path = "tests/glow_timing.rs"]
+mod glow_timing;
+#[cfg(test)]
+#[path = "tests/rays.rs"]
+mod rays;
 
 pub(super) const RENDERED_AHEAD: usize = 2;
 
@@ -52,11 +65,12 @@ pub(super) static RENDERERS_MADE: std::sync::atomic::AtomicUsize =
 pub(super) fn work(inbox: std::sync::mpsc::Receiver<Job>) {
     #[cfg(test)]
     RENDERERS_MADE.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    let renderer = metal::Renderer::new();
+    let renderer = metal::Renderer::new()
+        .map_err(|problem| log::warn!("the new tab glow can't be drawn: {problem}"));
     for job in inbox {
         match &renderer {
-            Some(renderer) => metal::play(renderer, &job.request, &job.clip),
-            None => job.clip.finish(0.0),
+            Ok(renderer) => metal::play(renderer, &job.request, &job.clip),
+            Err(()) => job.clip.finish(0.0),
         }
     }
 }

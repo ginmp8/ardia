@@ -1,6 +1,4 @@
-#[cfg(target_os = "macos")]
-mod macos;
-#[cfg(target_os = "windows")]
+#[cfg(windows)]
 mod windows;
 
 use super::schedule::TICK_GENERATION;
@@ -17,12 +15,12 @@ use SwitchEvent as E;
 use SwitchPhase as P;
 use ardia_ui::host::SwitchPhase;
 
-const NIGHTLY: UpdateChannel = UpdateChannel::Nightly;
-const STABLE: UpdateChannel = UpdateChannel::Stable;
+pub(super) const NIGHTLY: UpdateChannel = UpdateChannel::Nightly;
+pub(super) const STABLE: UpdateChannel = UpdateChannel::Stable;
 const N1: &str = "0.2.50 Nightly 1";
 const N2: &str = "0.2.50 Nightly 2";
 
-struct CleanState;
+pub(super) struct CleanState;
 
 impl Drop for CleanState {
     fn drop(&mut self) {
@@ -30,7 +28,7 @@ impl Drop for CleanState {
     }
 }
 
-fn reset() {
+pub(super) fn reset() {
     STAGED.with(|s| *s.borrow_mut() = None);
     STAGED_ACTION.with(|s| *s.borrow_mut() = None);
     DROPPED_FOR.with(|s| *s.borrow_mut() = None);
@@ -46,7 +44,7 @@ fn reset() {
     set_pending(None);
 }
 
-fn phase(c: &SwitchCheck) -> Option<SwitchPhase> {
+pub(super) fn phase(c: &SwitchCheck) -> Option<SwitchPhase> {
     c.report().map(|r| r.phase)
 }
 
@@ -65,7 +63,7 @@ fn pair(events: impl IntoIterator<Item = SwitchEvent>) -> (SwitchCheck, SwitchRe
     (sw(events), SwitchRetry::default())
 }
 
-fn stage(build: &str, shown: &str, ch: Option<&str>) {
+pub(super) fn stage(build: &str, shown: &str, ch: Option<&str>) {
     let entry = Staged {
         build: build.into(),
         shown: shown.into(),
@@ -220,7 +218,8 @@ fn pure_update_policy_helpers() {
     }
     for (url, key, valid) in [
         ("https://ardia.dev/appcast.xml", "key", true),
-        (" http://x/appcast.xml ", "key", true),
+        (" http://127.0.0.1:1/appcast.xml ", "key", true),
+        ("http://x/appcast.xml", "key", false),
         ("https://ardia.dev/appcast.xml", " ", false),
         ("file:///appcast.xml", "key", false),
         ("", "key", false),
@@ -332,7 +331,7 @@ fn staged_reads_drops_channel_switches_and_cycle_recovery() {
                  <key>CFBundleVersion</key><string>142</string></dict></plist>";
     std::fs::write(copy.join("Contents/Info.plist"), plist).unwrap();
     staged_copies::under_for_test(caches.path().to_path_buf());
-    staged_skipped_by_user(Some("142".into()));
+    clear_staged_for_skip("142".into());
     wait_for_skip_probe_for_test();
     assert!(rejected_update_outstanding());
     std::fs::remove_dir_all(caches.path().join("abc")).unwrap();
@@ -381,6 +380,168 @@ fn deferred_start_waits_for_its_turn_respects_stop_and_yields_to_eager_user_acti
 }
 
 #[test]
+fn the_deferred_start_prepares_on_a_worker_and_starts_where_it_was_asked() {
+    use super::schedule::{on_worker, prepare_then};
+    use std::sync::mpsc::{Receiver, channel};
+    use std::thread::ThreadId;
+    type Prepared = (Receiver<ThreadId>, Receiver<Box<dyn FnOnce() + Send>>);
+    fn preparing(generation: u64, stopped: bool, loaded: bool) -> (Prepared, impl FnOnce()) {
+        let (loading, loaded_on) = channel();
+        let (back, prepared) = channel();
+        let (release, held) = channel::<()>();
+        prepare_then(
+            Some(move || {
+                loading.send(std::thread::current().id()).unwrap();
+                held.recv_timeout(Duration::from_secs(5)).is_ok() && loaded
+            }),
+            on_worker,
+            move |start| back.send(start).unwrap(),
+            move || {
+                deferred_start_if(generation, true, true, stopped);
+            },
+        );
+        ((loaded_on, prepared), move || {
+            let _ = release.send(());
+        })
+    }
+    let forget = || UPDATER.with(|slot| *slot.borrow_mut() = None);
+    reset();
+    for (loaded, stopped, person_first, starts) in [
+        (true, false, false, true),
+        (false, false, false, true),
+        (true, true, false, false),
+        (true, false, true, true),
+    ] {
+        forget();
+        let generation = schedule_deferred_start(true, true).expect("scheduled");
+        let ((loaded_on, prepared), release) = preparing(generation, stopped, loaded);
+        assert!(!updater_running(), "nothing starts while the worker loads");
+        if person_first {
+            with(true, true, |updater| updater.background = false);
+        }
+        release();
+        let worker = loaded_on.recv_timeout(Duration::from_secs(30)).unwrap();
+        let start = prepared.recv_timeout(Duration::from_secs(30)).unwrap();
+        assert_ne!(
+            worker,
+            std::thread::current().id(),
+            "the load never runs on the thread that asked for the start"
+        );
+        start();
+        assert_eq!(updater_running(), starts);
+        if person_first {
+            assert!(
+                with(true, true, |updater| !updater.background),
+                "the updater the person started is kept"
+            );
+        }
+    }
+
+    forget();
+    let generation = schedule_deferred_start(true, true).expect("scheduled");
+    prepare_then(
+        Some(|| -> bool { panic!("a worker that never started can't prepare") }),
+        |_| Err(std::io::Error::other("no threads left")),
+        |_| panic!("nothing to hand back"),
+        move || {
+            deferred_start_if(generation, true, true, false);
+        },
+    );
+    assert!(updater_running(), "without a worker it starts right away");
+
+    forget();
+    prepare_start_with(|| panic!("a build without a feed has nothing to load"));
+    let generation = schedule_deferred_start(true, true).expect("scheduled");
+    schedule::deferred_start(generation, true, true);
+    assert!(updater_running(), "an isolated instance starts as before");
+    forget();
+    reset();
+}
+
+#[test]
+fn a_due_check_waits_until_the_settings_answer_in_every_order() {
+    use super::schedule::{unless_an_answer_waits, when_settings_answer};
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use std::sync::{Arc, Mutex};
+    type Held = Arc<Mutex<Vec<Box<dyn FnOnce() + Send>>>>;
+    thread_local! {
+        static RAN: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
+    }
+    const DUE: usize = 0;
+    const ANSWER: usize = 1;
+    const REFUSED: usize = 2;
+    const AT_ONCE: usize = 3;
+    reset();
+    for order in 0..4usize.pow(7) {
+        let questions = Rc::new(RefCell::new(Vec::new()));
+        let (mut generation, mut due, mut expected) = (0, None, Vec::new());
+        RAN.with(|ran| ran.borrow_mut().clear());
+        let finish = [ANSWER];
+        let steps = (0..7).map(|at| order / 4usize.pow(at) % 4).chain(finish);
+        for step in steps {
+            if step == ANSWER {
+                let question: Option<Box<dyn FnOnce() + Send>> = questions.borrow_mut().pop();
+                let Some(question) = question else { continue };
+                question();
+                expected.extend(due.take());
+                continue;
+            }
+            generation += 1;
+            let asking = !questions.borrow().is_empty();
+            let asked = Rc::clone(&questions);
+            let back: Held = Arc::default();
+            let handed = Arc::clone(&back);
+            when_settings_answer(
+                generation,
+                (step != AT_ONCE).then_some(|| {}),
+                move |job| {
+                    if step == REFUSED {
+                        return Err(std::io::Error::other("no threads left"));
+                    }
+                    asked.borrow_mut().push(Box::new(move || {
+                        job();
+                        let jobs = std::mem::take(&mut *back.lock().unwrap());
+                        jobs.into_iter().for_each(|job| job());
+                    }));
+                    Ok(())
+                },
+                move |job| handed.lock().unwrap().push(job),
+                |due| RAN.with(|ran| ran.borrow_mut().push(due)),
+            );
+            if step == AT_ONCE {
+                expected.push(generation);
+            } else if asking || step == DUE {
+                due = Some(generation);
+            }
+            assert!(questions.borrow().len() <= 1, "one question at a time");
+            RAN.with(|ran| assert_eq!(*ran.borrow(), expected, "nothing runs unanswered"));
+        }
+        assert!(questions.borrow().is_empty() && due.is_none());
+        RAN.with(|ran| assert_eq!(*ran.borrow(), expected, "order {order}"));
+    }
+
+    when_settings_answer(
+        7,
+        None,
+        |_| panic!("Linux and Windows keep these settings in a file"),
+        |_| panic!("nothing to hand back"),
+        |due| RAN.with(|ran| *ran.borrow_mut() = vec![due]),
+    );
+    RAN.with(|ran| assert_eq!(*ran.borrow(), [7]));
+    reset();
+
+    let ask: Option<fn()> = Some(|| {});
+    assert!(unless_an_answer_waits(ask).is_some());
+    reject_staged_for_test("142");
+    assert!(
+        unless_an_answer_waits(ask).is_none(),
+        "a rejected update is dropped at once, also while Ardia quits"
+    );
+    reset();
+}
+
+#[test]
 fn a_nightly_version_belongs_to_the_nightly_channel() {
     for (version, channel) in [
         ("0.2.51-nightly.2", NIGHTLY),
@@ -400,19 +561,6 @@ fn a_saved_channel_wins_over_the_build_channel() {
     assert_eq!(chosen_channel(Some("nightly"), unused), NIGHTLY);
     assert_eq!(chosen_channel(None, || NIGHTLY), NIGHTLY);
     assert_eq!(chosen_channel(Some("beta"), || NIGHTLY), NIGHTLY);
-}
-
-#[cfg(not(target_os = "macos"))]
-#[test]
-fn a_build_without_a_bundle_reports_the_ardia_version_and_its_channel() {
-    let version = crate::cli::current_app_version();
-    let state = Updater::new(true, false).state();
-    assert!(!version.is_empty());
-    assert_eq!(state.version, version);
-    assert_eq!(state.display_version, display_version(&version));
-    assert_eq!(state.channel, channel_of_version(&version));
-    assert_eq!(Updater::build_channel(), channel_of_version(&version));
-    assert!(!state.configured);
 }
 
 #[test]
@@ -529,41 +677,20 @@ fn retire_ready_clears_only_ready_phase_and_stale_desktop_sessions_are_rejected(
     check.handle(E::RetireReady);
     assert_eq!(phase(&check), Some(P::Found));
 
-    crate::updater_progress::deliver_desktop_progress(
-        Some(1),
-        1,
-        STABLE,
-        "0.2.53".into(),
-        500,
-        1000,
-    );
+    platform::progress::deliver_desktop_progress(Some(1), 1, STABLE, "0.2.53".into(), 500, 1000);
     assert_eq!(
         pending_update(),
         Some(PendingUpdate::downloading("0.2.53", 500, Some(1000)))
     );
 
     set_pending(None);
-    crate::updater_progress::deliver_desktop_progress(None, 1, STABLE, "0.2.53".into(), 750, 1000);
+    platform::progress::deliver_desktop_progress(None, 1, STABLE, "0.2.53".into(), 750, 1000);
     assert_eq!(pending_update(), None);
 
-    crate::updater_progress::deliver_desktop_progress(
-        Some(2),
-        1,
-        STABLE,
-        "0.2.53".into(),
-        900,
-        1000,
-    );
+    platform::progress::deliver_desktop_progress(Some(2), 1, STABLE, "0.2.53".into(), 900, 1000);
     assert_eq!(pending_update(), None);
 
-    crate::updater_progress::deliver_desktop_progress(
-        Some(2),
-        2,
-        STABLE,
-        "0.2.54".into(),
-        200,
-        1000,
-    );
+    platform::progress::deliver_desktop_progress(Some(2), 2, STABLE, "0.2.54".into(), 200, 1000);
     assert_eq!(
         pending_update(),
         Some(PendingUpdate::downloading("0.2.54", 200, Some(1000)))
@@ -579,7 +706,8 @@ fn retire_ready_clears_only_ready_phase_and_stale_desktop_sessions_are_rejected(
         .begin(
             "updater-session-test-1",
             "failed",
-            move || {
+            false,
+            move |_| {
                 let id = probe1.active_session();
                 tx1.send(id).unwrap();
                 done1_rx.recv().unwrap();
@@ -605,7 +733,8 @@ fn retire_ready_clears_only_ready_phase_and_stale_desktop_sessions_are_rejected(
         .begin(
             "updater-session-test-2",
             "failed",
-            move || {
+            false,
+            move |_| {
                 let id = probe2.active_session();
                 tx2.send(id).unwrap();
                 done2_rx.recv().unwrap();

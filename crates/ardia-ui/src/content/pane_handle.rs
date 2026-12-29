@@ -1,14 +1,13 @@
 use std::cell::Cell;
 use std::rc::Rc;
 
-use ardia_state::model::EffectiveLayout;
 use ardia_state::tabs::Tab;
 use ardia_state::{BrowserState, TabId};
 use ardia_theme::tokens::space;
 use gpui::{
-    Animation, AnimationExt, AnyElement, App, DispatchPhase, IntoElement, MouseExitEvent,
-    MouseMoveEvent, ParentElement, RenderOnce, SharedString, Styled, Window, canvas, div,
-    prelude::*,
+    AnyElement, App, DispatchPhase, IntoElement, MouseExitEvent, MouseMoveEvent,
+    NativeViewPointerEvent, ParentElement, Pixels, Point, RenderOnce, SharedString, Styled, Window,
+    canvas, div, prelude::*,
 };
 
 use crate::content::pane_drag::PaneDragSource;
@@ -17,11 +16,12 @@ use crate::content::toolbar::{
     pane_owns_incognito, toolbar_width,
 };
 use crate::msg::{Emit, Msg};
-use crate::primitives::tokens::hover_fade;
+use crate::primitives::controls::hover_fill_tween;
+use crate::primitives::tokens::Tween;
 use crate::scale::px;
 use crate::window::chrome::Chrome;
 use crate::window::layout::Rect;
-use crate::window::page_overlays::{HAIRLINE, HudShape, hud_plate, hud_radius};
+use crate::window::page_overlays::{HAIRLINE, HudShape, hud_radius};
 
 pub const USES: &str = "split_pane_handle_uses";
 pub const HEIGHT: f32 = 30.0;
@@ -83,10 +83,10 @@ fn peek_covers(state: &BrowserState, window: &str) -> bool {
 pub fn watches(
     state: &BrowserState,
     window: &str,
-    layout: EffectiveLayout,
+    toolbarless: bool,
     page_full_screen: bool,
 ) -> bool {
-    layout == EffectiveLayout::ArcSidebar
+    toolbarless
         && !page_full_screen
         && !peek_covers(state, window)
         && state
@@ -101,7 +101,7 @@ pub fn pane_handles(
     hovered: Option<&TabId>,
 ) -> Option<AnyElement> {
     let window = c.window.id.as_str();
-    let toolbarless = c.layout.layout == EffectiveLayout::ArcSidebar;
+    let toolbarless = c.layout.toolbarless();
     let covered = peek_covers(c.state, window);
     let in_split = panes.len() > 1;
     let plate = crate::window::caption_buttons::page_corner_plate(c.layout)
@@ -253,29 +253,19 @@ fn pane_handle(
         .flex()
         .justify_center()
         .child(
-            hud_plate(HudShape::Capsule, diameter, c.look.dark)
-                .id(SharedString::from(format!("pane-handle:{}", tab.id)))
-                .debug_selector(move || format!("pane-handle:{selector}"))
-                .occlude()
-                .w(px(width))
-                .h(px(height))
-                .flex_none()
-                .flex()
-                .when(stacked, |this| this.flex_col())
-                .justify_center()
-                .items_center()
-                .children(controls)
-                .map(|plate| {
-                    crate::content::web_slot::page_hole_shell(
-                        plate,
-                        hud_radius(HudShape::Capsule, diameter),
-                    )
-                })
-                .with_animation(
-                    SharedString::from(format!("pane-handle-appear:{}", tab.id)),
-                    Animation::new(hover_fade::show()),
-                    |plate, appear| plate.opacity(appear),
-                ),
+            c.p.control_panel(
+                SharedString::from(format!("pane-handle:{}", tab.id)),
+                hud_radius(HudShape::Capsule, diameter),
+            )
+            .debug_selector(move || format!("pane-handle:{selector}"))
+            .w(px(width))
+            .h(px(height))
+            .flex_none()
+            .flex()
+            .when(stacked, |this| this.flex_col())
+            .justify_center()
+            .items_center()
+            .children(controls),
         );
     Some(handle.into_any_element())
 }
@@ -301,14 +291,33 @@ impl RenderOnce for PaneHandles {
         let reported = hovered
             .as_ref()
             .and_then(|tab| self.watched.iter().position(|(watched, _)| watched == tab));
-        let shown = self.handles.into_iter().filter_map(|(tab, handle)| {
+        let now = crate::sidebar::motion_clock::now();
+        let fades = crate::platform::profile(cx).chrome.overlays_fade_over_pages
+            && crate::content::split_view::animates();
+        let mut fading = false;
+        let mut shown = Vec::new();
+        for (tab, handle) in self.handles {
             let drag = handle_drag(
                 &tab,
                 pane_drag.as_ref().map(|drag| (&drag.tab, drag.source)),
                 other_drag,
             );
-            handle_visible(hovered.as_ref() == Some(&tab), drag).then_some(handle)
-        });
+            let visible = handle_visible(hovered.as_ref() == Some(&tab), drag);
+            let key = SharedString::from(format!("pane-handle-fade:{tab}"));
+            let fade = window.use_keyed_state(key, cx, |_, _| Tween::at(0.0));
+            let instant = drag == HandleDrag::Other || !fades;
+            let opacity = fade.update(cx, |fade, _| {
+                hover_fill_tween(fade, visible, instant, now);
+                fading |= fade.running(now);
+                fade.value(now)
+            });
+            if visible || opacity > 0.0 {
+                shown.push(div().absolute().size_full().opacity(opacity).child(handle));
+            }
+        }
+        if fading {
+            window.request_animation_frame();
+        }
         div()
             .absolute()
             .left_0()
@@ -320,6 +329,11 @@ impl RenderOnce for PaneHandles {
     }
 }
 
+fn pane_of_page(panes: &[(TabId, Rect)], pointer: Option<Point<Pixels>>) -> Option<usize> {
+    let (x, y) = crate::scale::logical_point(pointer?);
+    pane_at(panes, None, x, y)
+}
+
 fn hover_watch(
     emit: Emit,
     panes: Vec<(TabId, Rect)>,
@@ -328,29 +342,48 @@ fn hover_watch(
 ) -> AnyElement {
     canvas(
         |_, _, _| {},
-        move |_, _, window, _| {
+        move |_, _, window, cx| {
             let last = Rc::new(Cell::new(reported));
-            let moved = (emit.clone(), Rc::clone(&last));
-            window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
-                if phase != DispatchPhase::Capture {
-                    return;
+            let report = Rc::new({
+                let panes = panes.clone();
+                move |over: Option<usize>, window: &mut Window, cx: &mut App| {
+                    if last.replace(over) == over {
+                        return;
+                    }
+                    let tab = over
+                        .and_then(|index| panes.get(index))
+                        .map(|(tab, _)| tab.clone());
+                    emit.send(Msg::PaneHover(tab), window, cx);
                 }
-                let (x, y) = crate::scale::logical_point(event.position);
-                let over = pane_at(&panes, blocked, x, y);
-                if over == moved.1.get() {
-                    return;
-                }
-                moved.1.set(over);
-                let tab = over
-                    .and_then(|index| panes.get(index))
-                    .map(|(tab, _)| tab.clone());
-                moved.0.send(Msg::PaneHover(tab), window, cx);
             });
-            let exited = (emit, last);
+            if blocked.is_none()
+                && let Some(page) = window.pointer_over_page()
+            {
+                let over = pane_of_page(&panes, Some(page));
+                if over != reported {
+                    let report = Rc::clone(&report);
+                    window.defer(cx, move |window, cx| report(over, window, cx));
+                }
+            }
+            let panes = Rc::new(panes);
+            let (moved, watched) = (Rc::clone(&report), Rc::clone(&panes));
+            window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                if phase == DispatchPhase::Capture {
+                    let (x, y) = crate::scale::logical_point(event.position);
+                    moved(pane_at(&watched, blocked, x, y), window, cx);
+                }
+            });
+            let (crossed, watched) = (Rc::clone(&report), Rc::clone(&panes));
+            window.on_mouse_event(move |_: &NativeViewPointerEvent, phase, window, cx| {
+                if phase == DispatchPhase::Capture {
+                    let page = window.pointer_over_page();
+                    crossed(pane_of_page(&watched, page), window, cx);
+                }
+            });
             window.on_mouse_event(move |_: &MouseExitEvent, phase, window, cx| {
-                if phase == DispatchPhase::Capture && exited.1.get().is_some() {
-                    exited.1.set(None);
-                    exited.0.send(Msg::PaneHover(None), window, cx);
+                if phase == DispatchPhase::Capture {
+                    let page = window.pointer_over_page();
+                    report(pane_of_page(&panes, page), window, cx);
                 }
             });
         },

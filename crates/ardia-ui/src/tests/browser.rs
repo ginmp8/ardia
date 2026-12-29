@@ -15,11 +15,11 @@ use ardia_state::windows::{
 use ardia_state::{Action, DownloadId, NewTab, TabId};
 use ardia_theme::{ProfileColor, layout, tokens};
 use gpui::{
-    App, BackdropAppearance, Bounds, Context, Corners, Modifiers, MouseButton, MouseDownEvent,
-    Pixels, TestAppContext, Window, point, px,
+    App, AppContext as _, BackdropAppearance, Bounds, Context, Corners, Modifiers, MouseButton,
+    MouseDownEvent, Pixels, TestAppContext, Window, point, px,
 };
 
-use super::support::{Browser, OpenWindow, SteppedClock, handle_of};
+use super::support::{Browser, OpenWindow, SteppedClock, handle_of, profile_of};
 use crate::UiHost;
 use crate::host_data::HostTopics;
 use crate::mock::HostCall;
@@ -31,6 +31,7 @@ use crate::popovers::toast::{
 use crate::popovers::toast_motion::LEAVE_MS;
 use crate::sidebar::motion_clock;
 use crate::window::browser_window::BrowserWindowView;
+use crate::window::close_question::CloseQuestion;
 use crate::window::native_views::{NativeViews, set_held_elsewhere};
 
 const START_URL: &str = "https://example.com/docs/start";
@@ -329,6 +330,7 @@ impl H {
             filename: name.into(),
             path: path.into(),
             state: DownloadState::Downloading,
+            failure_reason: None,
             paused: false,
             dangerous: None,
             received,
@@ -340,9 +342,11 @@ impl H {
             staging: None,
             start_time: None,
             file: None,
+            tab: None,
             extra: Default::default(),
         });
         self.act(cx, Action::UpsertDownload { download });
+        self.land_downloads(cx);
     }
 }
 
@@ -674,6 +678,7 @@ fn a_new_tab_command_bar_that_replaces_the_copied_one_still_hints(cx: &mut TestA
 
 #[gpui::test]
 fn the_shortcut_hint_reads_its_message_and_keys_to_assistive_tech(cx: &mut TestAppContext) {
+    let _clock = SteppedClock::start();
     let b = H::open(cx);
     b.keys(cx, "cmd-l");
     b.keys(cx, "cmd-c");
@@ -864,6 +869,56 @@ fn suggestions_complete_inline_respect_scopes_and_navigate(cx: &mut TestAppConte
 }
 
 #[gpui::test]
+fn tab_fills_a_title_match_and_leaves_the_url_editable(cx: &mut TestAppContext) {
+    let url = "https://github.com/example/shadowroom/tree/main?view=full#guide";
+    let b = H::open_gh(cx, &[(url, "Shadowroom guide")], "shadowroom");
+    let before = b.active_tab().url;
+    assert_eq!(b.panel_text(cx), "shadowroom");
+    b.keys(cx, "tab");
+    assert_eq!(b.panel_text(cx), url);
+    assert_eq!(b.active_tab().url, before);
+    b.typed(cx, "-two");
+    assert_eq!(b.panel_text(cx), format!("{url}-two"));
+    b.keys(cx, "enter");
+    assert_eq!(b.active_tab().url, format!("{url}-two"));
+}
+
+#[gpui::test]
+fn tab_fills_the_highlighted_open_tab_without_switching(cx: &mut TestAppContext) {
+    let b = H::open(cx);
+    let first = b.active();
+    b.visit(cx, ARDIA_GH, "Ardia on GitHub");
+    b.new_tab(cx, "https://github.com/");
+    let target = b.new_tab(cx, ARDIA_GH);
+    b.activate(cx, &first);
+    b.keys(cx, "cmd-l");
+    b.typed(cx, "github");
+    let index = b.view(cx, |v| {
+        use ardia_state::omnibox::suggest::Suggestion;
+        v.panel()
+            .result
+            .items
+            .iter()
+            .position(
+                |row| matches!(row, Suggestion::Page { tab_id: Some(id), .. } if id == &target),
+            )
+            .expect("the open tab is a suggestion")
+    });
+    assert!(
+        index > 0,
+        "the open page must be below the site search offer"
+    );
+    for _ in 0..index {
+        b.keys(cx, "down");
+    }
+    assert_eq!(b.panel_sel(cx), index);
+    b.keys(cx, "tab");
+    assert_eq!(b.panel_text(cx), ARDIA_GH);
+    assert_eq!(b.view(cx, |v| v.panel().typed().to_owned()), ARDIA_GH);
+    assert_eq!(b.active(), first);
+}
+
+#[gpui::test]
 fn a_typed_path_shows_and_opens_one_segment(cx: &mut TestAppContext) {
     let b = H::open_gh(
         cx,
@@ -892,6 +947,7 @@ fn custom_site_search_tab_to_search_uses_site_url_while_keeping_google_default(
         }]),
     );
     b.typed(cx, "prshv.com");
+    super::omnibox_hooks::let_typing_pause(cx);
     assert!(
         !b.host.take_suggestion_asks().is_empty(),
         "typing outside a scope asks the default engine"
@@ -904,7 +960,7 @@ fn custom_site_search_tab_to_search_uses_site_url_while_keeping_google_default(
     assert_eq!(scope.brand_color.as_deref(), Some("#6366F1"));
     b.host.take_suggestion_asks();
     b.typed(cx, "test xyz");
-    cx.run_until_parked();
+    super::omnibox_hooks::let_typing_pause(cx);
     let leaked: Vec<String> = b
         .host
         .take_suggestion_asks()
@@ -922,7 +978,10 @@ fn custom_site_search_tab_to_search_uses_site_url_while_keeping_google_default(
     assert!(!asks_in_scope);
     b.keys(cx, "enter");
     assert_eq!(b.active_tab().url, "https://prshv.com/search?q=test%20xyz");
-    assert_eq!(b.state().default_search_engine().id, "google");
+    assert_eq!(
+        b.state().default_search_engine(&profile_of(&b)).id,
+        "google"
+    );
 }
 
 #[gpui::test]
@@ -1110,9 +1169,7 @@ fn a_calendar_alert_sits_beside_the_tile_then_in_the_page_corner_once_the_sideba
     browser.activate_tab(cx, &page);
     assert_eq!(browser.active(), page);
     cx.executor()
-        .advance_clock(std::time::Duration::from_millis(
-            crate::live::views::ALERT_APPEAR_MS + 1,
-        ));
+        .advance_clock(crate::live::views::ALERT_APPEAR + std::time::Duration::from_millis(1));
     browser.redraw(cx);
     browser.redraw(cx);
 
@@ -1180,9 +1237,7 @@ fn with_top_tabs_and_no_calendar_tile_the_alert_sits_below_the_toolbar_in_the_pa
     });
     browser.keys(cx, "shift-cmd-s");
     cx.executor()
-        .advance_clock(std::time::Duration::from_millis(
-            crate::live::views::ALERT_APPEAR_MS + 1,
-        ));
+        .advance_clock(crate::live::views::ALERT_APPEAR + std::time::Duration::from_millis(1));
     browser.redraw(cx);
     browser.redraw(cx);
     assert!(browser.bounds(cx, "tab-strip").is_some());
@@ -1219,8 +1274,6 @@ fn divider_actions_clear_and_tidy_tabs_with_undo_toasts(cx: &mut TestAppContext)
     let toasts = b.toasts();
     assert!(b.tab_count() == 1 && toasts.len() == 1);
     assert!(toasts[0].message == "Cleared 3 Tabs" && b.shown(cx, "toasts"));
-    b.keys(cx, "shift-cmd-k");
-    assert_eq!(b.tab_count(), 1);
     b.toast_action(cx, toasts[0].id, "undoClearTabs");
     assert!(b.tab_count() == 4 && b.toasts().is_empty());
 
@@ -1238,6 +1291,63 @@ fn divider_actions_clear_and_tidy_tabs_with_undo_toasts(cx: &mut TestAppContext)
     let cmd = toasts[0].action.as_deref().unwrap_or_default();
     b.toast_action(cx, toasts[0].id, cmd);
     assert!(b.state().groups.is_empty());
+}
+
+#[gpui::test]
+fn close_all_tabs_closes_the_selected_tab_when_it_is_the_only_one_left(cx: &mut TestAppContext) {
+    let b = H::open(cx);
+    let selected = b.active();
+    b.keys(cx, "shift-cmd-k");
+    assert!(b.state().tab(selected.as_str()).is_none());
+    assert!(b.tab_count() == 1 && b.active_tab().url.is_empty());
+    let toasts = b.toasts();
+    assert!(toasts.len() == 1 && toasts[0].message == "Cleared 1 Tab");
+
+    b.keys(cx, "shift-cmd-k");
+    assert!(b.tab_count() == 1 && b.toasts().len() == 1);
+
+    b.toast_action(cx, toasts[0].id, "undoClearTabs");
+    assert!(b.active_tab().url == START_URL && b.toasts().is_empty());
+    assert_eq!(b.tab_count(), 1);
+}
+
+#[gpui::test]
+fn the_clear_button_closes_the_selected_tab_when_it_is_the_only_one_left(cx: &mut TestAppContext) {
+    let b = H::open(cx);
+    let selected = b.active();
+    b.hover_divider(cx);
+    b.click(cx, "clear-unpinned");
+    assert!(b.state().tab(selected.as_str()).is_none() && b.active_tab().url.is_empty());
+    let toasts = b.toasts();
+    assert!(toasts.len() == 1 && toasts[0].message == "Cleared 1 Tab");
+}
+
+#[gpui::test]
+fn close_all_tabs_counts_only_the_tabs_it_closes(cx: &mut TestAppContext) {
+    let b = H::open(cx);
+    let [left, right] = b.hosts(cx, ["left", "right"]);
+    b.split(cx, vec![left.clone(), right.clone()]);
+    b.activate(cx, &left);
+    b.keys(cx, "shift-cmd-k");
+    assert_eq!(b.tab_count(), 2);
+    assert_eq!(b.toasts()[0].message, "Cleared 1 Tab");
+
+    b.keys(cx, "shift-cmd-k");
+    assert!(b.state().tab(left.as_str()).is_none() && b.state().tab(right.as_str()).is_none());
+    let messages: Vec<String> = b.toasts().into_iter().map(|t| t.message).collect();
+    assert!(
+        messages.iter().any(|m| m == "Cleared 2 Tabs"),
+        "{messages:?}"
+    );
+}
+
+#[gpui::test]
+fn close_all_tabs_keeps_a_selected_tab_that_plays_sound(cx: &mut TestAppContext) {
+    let b = H::open(cx);
+    let selected = b.active();
+    super::tab_speaker::audible(&b, cx, &selected);
+    b.keys(cx, "shift-cmd-k");
+    assert!(b.active() == selected && b.toasts().is_empty());
 }
 
 #[gpui::test]
@@ -1265,8 +1375,14 @@ fn toasts_expire_stack_and_dismiss_with_their_tabs(cx: &mut TestAppContext) {
         .fold(page.top(), Pixels::max);
     let (first, second) = (b.rect(cx, "toast-slot:0"), b.rect(cx, "toast-slot:1"));
     let margin = px(layout::panel::POPOVER_MARGIN);
+    let window_centre = b
+        .view(cx, |view| {
+            view.chrome_layout().map(|layout| layout.width / 2.0)
+        })
+        .map(crate::scale::px)
+        .expect("a laid out window");
     for slot in [first, second] {
-        assert!((slot.center().x - page.center().x).abs() <= px(1.0));
+        assert!((slot.center().x - window_centre).abs() <= px(1.0));
     }
     assert!((first.top() - (bars + margin)).abs() <= px(1.0) && second.top() >= first.bottom());
     assert_eq!(first.size.height, px(tokens::toast_layout::CAPSULE_HEIGHT));
@@ -1342,6 +1458,225 @@ fn toast_focus_pointer_holds_and_stacking_timers(cx: &mut TestAppContext) {
     hold_ptr(cx, false);
     expire(cx, 61_000);
     assert!(b.toast_ids().is_empty());
+}
+
+#[gpui::test]
+fn tab_reaches_the_buttons_of_every_two_button_toast(cx: &mut TestAppContext) {
+    let _clock = SteppedClock::start();
+    let b = H::open(cx);
+    let make = |id: u64| {
+        let now = motion_clock::now_ms();
+        let mut toast = mk_toast(id, format!("toast {id}"), now, Some(60_000));
+        toast.action = Some(format!("busyTab:{id}"));
+        toast
+    };
+    let on = |cx: &mut TestAppContext| b.update(cx, |v, window, _| v.toast_focus.focused(window));
+    let dismiss = |cx: &mut TestAppContext, id| {
+        let window = b.window.clone();
+        b.act(cx, Action::DismissToast { window, id });
+    };
+    b.push_toast(cx, make(1));
+    arrive(&b, cx);
+    b.update(cx, |v, window, cx| window.focus(&v.focus, cx));
+    for (key, chip) in [("tab", 0), ("tab", 1), ("tab", 0), ("shift-tab", 1)] {
+        b.keys(cx, key);
+        assert_eq!(on(cx), Some((Some(1), chip)), "one toast: {key}");
+    }
+    b.push_toast(cx, make(2));
+    arrive(&b, cx);
+    assert_eq!(on(cx), Some((Some(1), 1)), "a newer toast takes nothing");
+    for (key, stop) in [
+        ("tab", (Some(2), 0)),
+        ("tab", (Some(2), 1)),
+        ("tab", (Some(1), 0)),
+        ("shift-tab", (Some(2), 1)),
+        ("shift-tab", (Some(2), 0)),
+        ("shift-tab", (Some(1), 1)),
+    ] {
+        b.keys(cx, key);
+        assert_eq!(on(cx), Some(stop), "two toasts: {key}");
+        assert_eq!(b.view(cx, |v| v.ui().toast_hold.focused), stop.0);
+    }
+    dismiss(cx, 1);
+    assert_eq!(on(cx), Some((Some(2), 1)), "the one left takes the focus");
+    dismiss(cx, 2);
+    b.push_toast(cx, make(3));
+    assert_eq!(on(cx), None, "a later toast takes nothing by itself");
+    b.push_toast(cx, make(4));
+    b.update(cx, |v, window, cx| window.focus(&v.focus, cx));
+    b.keys(cx, "tab");
+    assert_eq!(on(cx), Some((Some(4), 0)), "Tab starts at the newest");
+    b.push_toast(cx, make(5));
+    arrive(&b, cx);
+    b.update(cx, |v, window, cx| window.focus(&v.focus, cx));
+    let ring = [5, 4, 3].map(|id| [(Some(id), 0), (Some(id), 1)]).concat();
+    for stop in ring.iter().chain(&ring[..1]) {
+        b.keys(cx, "tab");
+        assert_eq!(on(cx), Some(*stop), "three toasts, newest to oldest");
+    }
+    for stop in ring.iter().rev() {
+        b.keys(cx, "shift-tab");
+        assert_eq!(on(cx), Some(*stop), "three toasts, back again");
+    }
+}
+
+#[gpui::test]
+fn tab_reaches_a_message_from_the_browsers_own_buttons(cx: &mut TestAppContext) {
+    use crate::platform::Platform;
+    let _clock = SteppedClock::start();
+    for (platform, key, chip) in [
+        (Platform::Windows, "tab", 0),
+        (Platform::Windows, "shift-tab", 1),
+        (Platform::Linux, "tab", 0),
+        (Platform::Linux, "shift-tab", 1),
+    ] {
+        let b = H(Browser::open_on(cx, platform));
+        b.redraw(cx);
+        b.update(cx, |v, window, cx| window.focus(&v.focus, cx));
+        cx.run_until_parked();
+        assert!(b.tab_to_app_menu(cx, key), "{platform:?}: {key}");
+        for id in [1, 2] {
+            let now = motion_clock::now_ms();
+            let mut toast = mk_toast(id, format!("toast {id}"), now, Some(60_000));
+            toast.action = Some(format!("busyTab:{id}"));
+            b.push_toast(cx, toast);
+        }
+        arrive(&b, cx);
+        let on =
+            |cx: &mut TestAppContext| b.update(cx, |v, window, _| v.toast_focus.focused(window));
+        assert_eq!(on(cx), None, "{platform:?}: the messages take nothing");
+        let reached = (0..40).any(|_| {
+            b.keys(cx, key);
+            on(cx).is_some()
+        });
+        assert!(reached, "{platform:?}: {key} walks past the messages");
+        assert_eq!(on(cx), Some((Some(2), chip)), "{platform:?}: {key}");
+        assert_eq!(b.view(cx, |v| v.ui().toast_hold.focused), Some(2));
+    }
+}
+
+#[gpui::test]
+fn a_toast_tab_reaches_stays_from_the_same_key_press_on(cx: &mut TestAppContext) {
+    let _clock = SteppedClock::start();
+    let b = H::open(cx);
+    for id in [1, 2] {
+        let now = motion_clock::now_ms();
+        let mut toast = mk_toast(id, format!("toast {id}"), now, Some(60_000));
+        toast.action = Some(format!("busyTab:{id}"));
+        b.push_toast(cx, toast);
+    }
+    arrive(&b, cx);
+    b.update(cx, |v, window, cx| window.focus(&v.focus, cx));
+    for held in [2, 2, 1] {
+        let hold = cx
+            .update_window(b.handle.into(), |view, window, cx| {
+                window.dispatch_keystroke(gpui::Keystroke::parse("tab").expect("a key"), cx);
+                let view = view.downcast::<BrowserWindowView>().expect("the window");
+                view.read(cx).ui().toast_hold.focused
+            })
+            .expect("the window is open");
+        assert_eq!(hold, Some(held), "before the next frame");
+        cx.run_until_parked();
+    }
+}
+
+#[gpui::test]
+fn a_toast_tab_reaches_as_its_fade_ends_stays(cx: &mut TestAppContext) {
+    let _clock = SteppedClock::start();
+    let b = H::open(cx);
+    let now = motion_clock::now_ms();
+    let mut toast = mk_toast(1, "toast 1".to_owned(), now, Some(5_000));
+    toast.action = Some("busyTab:1".to_owned());
+    b.push_toast(cx, toast);
+    arrive(&b, cx);
+    b.update(cx, |v, window, cx| window.focus(&v.focus, cx));
+    let fading = (0..1_000).any(|_| {
+        advance(cx, 16);
+        b.redraw(cx);
+        b.view(cx, |v| v.toast_leaving_since(1)).is_some()
+    });
+    assert!(fading, "the message starts to fade");
+    motion_clock::advance(Duration::from_millis(LEAVE_MS as u64));
+    cx.update_window(b.handle.into(), |_, window, cx| {
+        window.refresh();
+        window.dispatch_keystroke(gpui::Keystroke::parse("tab").expect("a key"), cx);
+    })
+    .expect("the window is open");
+    cx.run_until_parked();
+    assert_eq!(b.toast_ids(), [1]);
+    assert_eq!(b.view(cx, |v| v.ui().toast_hold.focused), Some(1));
+    assert_eq!(b.view(cx, |v| v.toast_leaving_since(1)), None);
+}
+
+#[gpui::test]
+fn enter_and_space_press_the_button_of_an_older_toast(cx: &mut TestAppContext) {
+    let _clock = SteppedClock::start();
+    for key in ["enter", "space"] {
+        for (tabs, command) in [(3, "busyTabKeep:1"), (4, "busyTabSleep:1")] {
+            let b = H::open(cx);
+            for id in [1, 2] {
+                let now = motion_clock::now_ms();
+                let mut toast = mk_toast(id, format!("toast {id}"), now, Some(60_000));
+                toast.action = Some(format!("busyTab:{id}"));
+                b.push_toast(cx, toast);
+            }
+            arrive(&b, cx);
+            b.update(cx, |v, window, cx| window.focus(&v.focus, cx));
+            for _ in 0..tabs {
+                b.keys(cx, "tab");
+            }
+            b.keys(cx, key);
+            assert_eq!(b.host.toast_commands(), [command], "{key}");
+            assert_eq!(b.toast_ids(), [2], "{key} leaves the newer toast");
+            let on = b.update(cx, |v, window, _| v.toast_focus.focused(window));
+            assert_eq!(on, None, "{key} hands the keyboard back");
+        }
+    }
+}
+
+#[gpui::test]
+fn a_toast_that_takes_over_a_focused_button_waits_like_the_one_before(cx: &mut TestAppContext) {
+    let _clock = SteppedClock::start();
+    let b = H::open(cx);
+    let make = |id: u64| {
+        let mut toast = mk_toast(
+            id,
+            format!("toast {id}"),
+            motion_clock::now_ms(),
+            Some(5_000),
+        );
+        toast.action = Some(format!("busyTab:{id}"));
+        toast
+    };
+    b.push_toast(cx, make(1));
+    b.redraw(cx);
+    b.update(cx, |v, window, cx| window.focus(&v.focus, cx));
+    b.keys(cx, "tab");
+    let window = b.window.clone();
+    b.host.dispatch(Action::DismissToast {
+        window: window.clone(),
+        id: 1,
+    });
+    b.host.dispatch(Action::PushToast {
+        window,
+        toast: make(2),
+    });
+    cx.run_until_parked();
+    b.redraw(cx);
+    let on = b.update(cx, |v, window, _| v.toast_focus.focused(window));
+    assert_eq!(on, Some((Some(2), 0)));
+    assert_eq!(b.view(cx, |v| v.ui().toast_hold.focused), Some(2));
+    expire(cx, 20_000);
+    b.redraw(cx);
+    expire(cx, 1_000);
+    assert_eq!(b.toast_ids(), [2], "its button has the keyboard");
+    b.update(cx, |v, window, cx| window.focus(&v.focus, cx));
+    b.redraw(cx);
+    for _ in 0..3 {
+        expire(cx, 5_000);
+        b.redraw(cx);
+    }
+    assert!(b.toast_ids().is_empty(), "it leaves once focus has left");
 }
 
 #[gpui::test]
@@ -1447,8 +1782,9 @@ fn tab_context_menu_renames_mutes_and_top_strip_renames(cx: &mut TestAppContext)
     assert!(!b.shown(cx, "context-menu"));
     b.submit(cx, "Docs Home");
     assert_eq!(b.tab(&active).custom_title.as_deref(), Some("Docs Home"));
-    let (tab, muted) = (active.clone(), true);
-    b.send(cx, Msg::Mute { tab, muted });
+    let state = b.host.store().snapshot();
+    let mute = ardia_state::mute::toggle_mute(&state, &b.tab(&active));
+    b.send(cx, Msg::Stores(mute));
     assert!(b.tab(&active).muted);
 
     let b = H::open(cx);
@@ -1521,9 +1857,10 @@ fn native_page_views_mount_receive_clicks_and_focus_panes(cx: &mut TestAppContex
     let b = H::open(cx);
     let left = b.active();
     b.set_native(cx, &left, ptr::<u8>(), None);
+    let radius = b.read(cx, |v, _| v.chrome_layout().unwrap().page_corner_radius());
     let want = Corners {
-        bottom_right: px(7.),
-        bottom_left: px(7.),
+        bottom_right: px(radius),
+        bottom_left: px(radius),
         ..Default::default()
     };
     let got = b.read(cx, |v, cx| v.natives.corners(&left, cx));
@@ -1587,8 +1924,25 @@ fn the_native_page_corner_nests_in_the_window_corner_at_every_page_frame(cx: &mu
         assert_eq!(inset, f32::from(page_frame), "{case}");
         assert_eq!(laid, radius, "{case}");
         assert_eq!(laid_edge, edge, "{case}");
-        let bottom = (corners.bottom_left, corners.bottom_right);
-        assert_eq!(bottom, (px(radius), px(radius)), "{case}");
+        let drawn = f32::from(corners.bottom_right);
+        assert_eq!(corners.bottom_left, corners.bottom_right, "{case}");
+        if gpui::BorderStyle::CONTINUOUS_EXTENT > 1.0 && radius > 0.0 && edge > 0.0 {
+            assert!(drawn > radius && drawn - radius < 0.5, "{case}");
+        } else {
+            assert_eq!(drawn, radius, "{case}");
+        }
+        let card = b.rect(cx, "content-card");
+        b.update(cx, |_, window, _| {
+            let scale = window.scale_factor();
+            let reach = drawn * gpui::BorderStyle::CONTINUOUS_EXTENT * scale;
+            assert!(
+                window.painted_quads().iter().any(|quad| {
+                    quad.bounds == card.scale(scale)
+                        && (quad.corner_radii.top_right.0 - reach).abs() < 0.01
+                }),
+                "{case} card should follow the window curve"
+            );
+        });
     }
 }
 
@@ -1631,11 +1985,27 @@ fn shifted_shortcuts_follow_active_keyboard_layout_and_exact_symbols(cx: &mut Te
     b.hosts(cx, ["two", "three"]);
     let before = b.active();
     let azerty = ShiftLayer::from_keys([('&', '1'), ('é', '2'), ('-', '_'), ('=', '+')]);
-    set_shift(cx, azerty);
+    set_shift(cx, azerty.clone());
     b.redraw(cx);
     super::capture::capture_calls(&b);
     b.keys(cx, "cmd-2");
-    assert!(b.active() == before && !super::capture::capture_calls(&b).is_empty());
+    let offered = ardia_state::commands::Command::Capture.refusal().is_none();
+    let captured = !super::capture::capture_calls(&b).is_empty();
+    assert_eq!(captured, offered);
+    assert_eq!(
+        b.active() == before,
+        offered,
+        "Select Tab 2 takes the press only where Capture isn't offered"
+    );
+
+    let b = H::open(cx);
+    b.hosts(cx, ["two", "three"]);
+    let tab = b.active();
+    set_shift(cx, azerty);
+    b.rebind(cx, "zoomIn", "⇧⌘2");
+    b.keys(cx, "cmd-2");
+    assert_eq!(b.active(), tab, "Zoom In's own ⇧⌘2 beats Select Tab 2");
+    assert_eq!(b.zoom(&tab), 1.1);
 }
 
 #[gpui::test]
@@ -1804,6 +2174,31 @@ fn shift_ranges_and_grouped_tab_drop(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn backspace_removes_one_thai_mark_in_the_command_bar_find_and_rename(cx: &mut TestAppContext) {
+    let b = H::open(cx);
+    let tab = b.active();
+    b.keys(cx, "cmd-l");
+    b.typed(cx, "ที่");
+    b.keys(cx, "backspace");
+    assert_eq!(
+        b.read(cx, |v, cx| v.panel().input.read(cx).typed().to_owned()),
+        "ที"
+    );
+    b.keys_all(cx, "escape cmd-f");
+    b.typed(cx, "น้ำ");
+    b.keys(cx, "backspace");
+    assert_eq!(
+        b.read(cx, |v, cx| v.find_input.read(cx).text().to_owned()),
+        "น้"
+    );
+    b.keys(cx, "escape");
+    b.start_rename(cx, &tab);
+    b.typed(cx, "เพื่อ");
+    b.keys_all(cx, "backspace backspace enter");
+    assert_eq!(b.tab(&tab).custom_title.as_deref(), Some("เพื"));
+}
+
+#[gpui::test]
 fn the_rename_field_takes_option_backspace_and_line_deletes(cx: &mut TestAppContext) {
     cx.update(|cx| crate::platform::set(ardia_state::platform::Platform::Mac, cx));
     let b = H::open(cx);
@@ -1822,9 +2217,183 @@ fn closing_with_a_download_in_flight_asks_first(cx: &mut TestAppContext) {
     assert!(!visual.simulate_close(), "red button waits");
     visual.run_until_parked();
     let close = HostCall::CloseWindow(b.window.clone());
-    assert!(!b.has_call(&close) && b.view(cx, |v| v.confirm_close));
+    assert!(!b.has_call(&close) && b.view(cx, |v| v.confirm_close.is_some()));
     b.send(cx, Msg::ConfirmClose(true));
     assert!(b.has_call(&close));
+}
+
+#[gpui::test]
+fn the_download_question_is_the_windows_only_close_question(cx: &mut TestAppContext) {
+    let b = H::open(cx);
+    b.add_download(cx, "d-2", "big.iso", "", "");
+    let close = HostCall::CloseWindow(b.window.clone());
+    let mut visual = b.visual(cx);
+    let command = CloseQuestion::begin(Some(b.window.clone())).expect("no question yet");
+    assert!(!visual.simulate_close());
+    visual.run_until_parked();
+    assert!(!b.has_call(&close) && b.view(cx, |v| v.confirm_close.is_none()));
+    drop(command);
+
+    let leaves: [fn(&H, &mut TestAppContext); 3] = [
+        |b, cx| b.send(cx, Msg::ConfirmClose(false)),
+        |b, cx| b.visual(cx).simulate_keystrokes("escape"),
+        |b, cx| b.send(cx, Msg::ConfirmClose(true)),
+    ];
+    for (turn, leave) in leaves.into_iter().enumerate() {
+        assert!(!visual.simulate_close());
+        visual.run_until_parked();
+        assert!(CloseQuestion::is_open(&b.window), "turn {turn}");
+        leave(&b, cx);
+        assert!(!CloseQuestion::is_open(&b.window), "turn {turn}");
+        assert_eq!(b.has_call(&close), turn == 2);
+    }
+}
+
+#[gpui::test]
+fn a_held_close_key_never_answers_the_download_question(cx: &mut TestAppContext) {
+    let b = H::open(cx);
+    b.add_download(cx, "d-2", "big.iso", "", "");
+    let close = HostCall::CloseWindow(b.window.clone());
+    b.run(cx, ardia_state::commands::Command::CloseWindow.id());
+    assert!(b.view(cx, |v| v.confirm_close.is_some()));
+    gpui::note_key_repeats(true);
+    for _ in 0..5 {
+        b.run(cx, ardia_state::commands::Command::CloseWindow.id());
+        assert!(!b.visual(cx).simulate_close(), "Alt+F4 repeats, too");
+    }
+    assert!(!b.has_call(&close) && b.view(cx, |v| v.confirm_close.is_some()));
+    gpui::note_key_repeats(false);
+    b.run(cx, ardia_state::commands::Command::CloseWindow.id());
+    assert!(b.has_call(&close), "a second press still closes");
+}
+
+#[gpui::test]
+fn a_close_key_that_seems_to_repeat_in_a_page_leaves_the_download_question(
+    cx: &mut TestAppContext,
+) {
+    if cx.read(crate::platform::current).is_mac() {
+        return;
+    }
+    let b = H::open(cx);
+    b.add_download(cx, "d-2", "big.iso", "", "");
+    let close = HostCall::CloseWindow(b.window.clone());
+    let page = b.active();
+    let handle = std::ptr::NonNull::<u8>::dangling().as_ptr().cast();
+    b.host.set_native_views(
+        page.clone(),
+        Some(ardia_engine::NativeViewHandle(handle)),
+        None,
+    );
+    b.redraw(cx);
+    b.update(cx, |view, window, cx| {
+        let focus = view.natives.focus_handle(&page, cx);
+        window.focus(&focus.expect("the page's own view"), cx);
+    });
+    let press = |cx: &mut TestAppContext, repeat: gpui::NativeRepeat| {
+        let in_page = b.update(cx, |view, window, cx| {
+            let focus = view.natives.focus_handle(&page, cx);
+            focus.is_some_and(|focus| focus.is_focused(window))
+        });
+        assert!(in_page, "the page has the keyboard");
+        let taken = gpui::dispatch_native_key(repeat, Vec::new(), || {
+            cx.simulate_key_down_before_native_view(
+                b.handle.into(),
+                gpui::KeyDownEvent {
+                    keystroke: gpui::Keystroke::parse("ctrl-shift-w").unwrap(),
+                    is_held: false,
+                    prefer_character_input: false,
+                },
+            )
+        });
+        assert!(taken, "Ardia takes the shortcut before the page");
+        cx.run_until_parked();
+    };
+    press(cx, gpui::NativeRepeat::No);
+    for _ in 0..3 {
+        press(cx, gpui::NativeRepeat::SeemsTo);
+        assert!(!b.has_call(&close) && b.view(cx, |v| v.confirm_close.is_some()));
+    }
+    press(cx, gpui::NativeRepeat::No);
+    assert!(b.has_call(&close), "a second press still closes");
+}
+
+#[gpui::test]
+fn a_close_shortcut_is_a_repeat_until_its_key_or_a_button_says_otherwise(cx: &mut TestAppContext) {
+    if cx.read(crate::platform::current).is_mac() {
+        return;
+    }
+    let b = H::open(cx);
+    b.add_download(cx, "d-2", "big.iso", "", "");
+    let close = HostCall::CloseWindow(b.window.clone());
+    let keystroke = gpui::Keystroke::parse("ctrl-shift-w").expect("the close shortcut");
+    let press = |cx: &mut TestAppContext, is_held| {
+        let mut visual = b.visual(cx);
+        visual.simulate_event(gpui::KeyDownEvent {
+            keystroke: keystroke.clone(),
+            is_held,
+            prefer_character_input: false,
+        });
+        visual.run_until_parked();
+    };
+    press(cx, false);
+    press(cx, true);
+    press(cx, true);
+    assert!(!b.has_call(&close) && b.view(cx, |v| v.confirm_close.is_some()));
+    b.visual(cx).simulate_event(gpui::MouseUpEvent {
+        button: gpui::MouseButton::Left,
+        position: gpui::Point::default(),
+        modifiers: gpui::Modifiers::default(),
+        click_count: 1,
+    });
+    assert!(
+        !gpui::key_repeats(),
+        "a window button closes after its click"
+    );
+    press(cx, true);
+    b.visual(cx).simulate_event(gpui::KeyUpEvent {
+        keystroke: keystroke.clone(),
+    });
+    press(cx, false);
+    assert!(b.has_call(&close));
+}
+
+#[gpui::test]
+fn only_a_second_press_answers_the_download_question_in_every_order_of_key_events(
+    cx: &mut TestAppContext,
+) {
+    if cx.read(crate::platform::current).is_mac() {
+        return;
+    }
+    const EVENTS: usize = 6;
+    for plan in 0..1usize << EVENTS {
+        let b = H::open(cx);
+        b.add_download(cx, "d-2", "big.iso", "", "");
+        let close = HostCall::CloseWindow(b.window.clone());
+        let keystroke = gpui::Keystroke::parse("ctrl-shift-w").expect("the close shortcut");
+        let (mut down, mut presses) = (false, 0);
+        for at in 0..EVENTS {
+            let lets_go = down && (plan >> at) & 1 == 1;
+            let mut visual = b.visual(cx);
+            if lets_go {
+                visual.simulate_event(gpui::KeyUpEvent {
+                    keystroke: keystroke.clone(),
+                });
+            } else {
+                presses += usize::from(!down);
+                visual.simulate_event(gpui::KeyDownEvent {
+                    keystroke: keystroke.clone(),
+                    is_held: down,
+                    prefer_character_input: false,
+                });
+            }
+            down = !lets_go;
+            visual.run_until_parked();
+            assert_eq!(b.has_call(&close), presses > 1, "plan {plan:b}, event {at}");
+            if presses > 1 {
+                break;
+            }
+        }
+    }
 }
 
 #[gpui::test]

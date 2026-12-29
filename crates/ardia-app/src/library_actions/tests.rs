@@ -1,7 +1,5 @@
 use super::*;
-use ardia_engine::BrowsingDataKind;
 use ardia_state::actions::Action;
-use ardia_ui::ClearBrowsingData;
 
 #[test]
 fn archives_are_told_apart_from_other_downloads() {
@@ -14,7 +12,7 @@ fn archives_are_told_apart_from_other_downloads() {
 }
 
 #[test]
-fn opening_a_downloaded_zip_reveals_it_once_and_other_files_only_open() {
+fn a_zip_opened_unseen_is_revealed_once_and_other_files_only_open() {
     let _sharing = crate::telemetry::test_client::start(true);
     let on = ardia_telemetry::consent_now();
     let _ = ardia_telemetry::counts::take(on.as_ref());
@@ -23,6 +21,7 @@ fn opening_a_downloaded_zip_reveals_it_once_and_other_files_only_open() {
     let run = |path: &str| {
         futures::executor::block_on(open_download_with(
             path,
+            true,
             |path| {
                 calls.borrow_mut().push(("open", path.to_owned()));
                 std::future::ready(present.contains(&path))
@@ -52,6 +51,19 @@ fn opening_a_downloaded_zip_reveals_it_once_and_other_files_only_open() {
 }
 
 #[test]
+fn a_zip_that_opens_in_a_visible_app_shows_no_folder_as_well() {
+    let reveals = std::cell::Cell::new(0);
+    let opened = futures::executor::block_on(open_download_with(
+        "/d/Report.zip",
+        false,
+        |_| std::future::ready(true),
+        |_| reveals.set(reveals.get() + 1),
+    ));
+    assert!(opened);
+    assert_eq!(reveals.get(), 0);
+}
+
+#[test]
 fn an_archive_is_revealed_only_after_its_open_answers_yes() {
     let _sharing = crate::telemetry::test_client::start(true);
     for answer in [true, false] {
@@ -59,6 +71,7 @@ fn an_archive_is_revealed_only_after_its_open_answers_yes() {
         let (answered, waiting) = futures::channel::oneshot::channel::<bool>();
         let mut opening = Box::pin(open_download_with(
             "/d/Report.zip",
+            true,
             |_| async move { waiting.await.unwrap_or(false) },
             |_| reveals.set(reveals.get() + 1),
         ));
@@ -183,6 +196,32 @@ fn downloads_after_allowing_multiple_downloads_count_as_follow_ups_once_the_wind
 }
 
 #[test]
+fn download_failures_count_once_per_transition_under_consent() {
+    let _started = crate::telemetry::test_client::start_isolated(true);
+    let _scope = crate::control_scope::ControlScope::isolated();
+    let mut download: Download = serde_json::from_value(serde_json::json!({
+        "id": "dl-failure-reason", "state": "downloading"
+    }))
+    .unwrap();
+    let _ = taken("download_failed_disk_full");
+    let mut fail = || {
+        download.state = DownloadState::Downloading;
+        download.failure_reason = None;
+        note_download_flow(&download, false);
+        download.state = DownloadState::Failed;
+        download.failure_reason = Some(ardia_state::downloads::DownloadFailureReason::DiskFull);
+        note_download_flow(&download, false);
+        note_download_flow(&download, false);
+    };
+    ardia_telemetry::counts::counting_under(None, &mut fail);
+    assert_eq!(taken("download_failed_disk_full"), 0);
+    fail();
+    assert_eq!(taken("download_failed_disk_full"), 1);
+    download.state = DownloadState::Cancelled;
+    note_download_flow(&download, false);
+}
+
+#[test]
 fn download_progress_is_counted_each_time_a_running_download_shows_new_numbers() {
     let _started = crate::telemetry::test_client::start(true);
     let (app, engine) = downloads_app("download-progress");
@@ -192,20 +231,6 @@ fn download_progress_is_counted_each_time_a_running_download_shows_new_numbers()
     send_download(&app, &engine, "dl-progress", "downloading", 40.0);
     send_download(&app, &engine, "dl-progress", "finished", 100.0);
     assert_eq!(taken("download_progress_updates"), 2);
-}
-
-#[test]
-fn site_data_clears_cookies_and_cache() {
-    let request = ClearBrowsingData {
-        history: false,
-        site_data: true,
-        since: None,
-        started_at: 0,
-    };
-    assert_eq!(
-        browsing_data_kinds(&request),
-        vec![BrowsingDataKind::SiteData, BrowsingDataKind::Cache]
-    );
 }
 
 #[test]
@@ -275,4 +300,12 @@ fn an_unverifiable_supplied_trash_landing_fails_closed() {
         "a move nothing can check never stands for an unrecorded download"
     );
     assert_eq!(taken(TRASH_LANDING_UNKNOWN), 1);
+}
+
+#[test]
+fn a_refused_clear_never_waits_for_an_app_that_is_gone() {
+    use futures::FutureExt;
+    let gone = std::sync::Weak::new();
+    let waited = AppCoordinator::engine_events_applied(&gone).now_or_never();
+    assert_eq!(waited, Some(()));
 }

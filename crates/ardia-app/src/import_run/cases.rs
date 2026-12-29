@@ -2,11 +2,13 @@ use super::services::{HISTORY_BATCH, saved_origin};
 use super::*;
 use crate::import_readers::fixture;
 
-fn coordinator(setup: impl FnOnce(&ardia_engine::MockBrowserEngine)) -> Arc<AppCoordinator> {
+pub(crate) fn coordinator(
+    setup: impl FnOnce(&ardia_engine::MockBrowserEngine),
+) -> Arc<AppCoordinator> {
     coordinator_and_engine(setup).0
 }
 
-fn coordinator_and_engine(
+pub(crate) fn coordinator_and_engine(
     setup: impl FnOnce(&ardia_engine::MockBrowserEngine),
 ) -> (Arc<AppCoordinator>, Arc<ardia_engine::MockBrowserEngine>) {
     let store = Arc::new(crate::test_fixtures::fresh_store(
@@ -21,7 +23,7 @@ fn coordinator_and_engine(
     (app, mock)
 }
 
-fn plan_for(source: &str, path: &str, kinds: &[&str]) -> ImportPlan {
+pub(crate) fn plan_for(source: &str, path: &str, kinds: &[&str]) -> ImportPlan {
     ImportPlan {
         source_id: source.into(),
         source_name: source.into(),
@@ -37,7 +39,7 @@ fn plan_for(source: &str, path: &str, kinds: &[&str]) -> ImportPlan {
     }
 }
 
-fn chrome(kinds: &[&str]) -> ImportPlan {
+pub(crate) fn chrome(kinds: &[&str]) -> ImportPlan {
     plan_for(
         "chrome",
         "home/Library/Application Support/Google/Chrome/Default",
@@ -45,7 +47,7 @@ fn chrome(kinds: &[&str]) -> ImportPlan {
     )
 }
 
-fn begin(app: &AppCoordinator, plan: &ImportPlan) -> u64 {
+pub(super) fn begin(app: &AppCoordinator, plan: &ImportPlan) -> u64 {
     app.begin_import(
         &plan.source_name,
         stages_for(&ImportRequest {
@@ -55,12 +57,12 @@ fn begin(app: &AppCoordinator, plan: &ImportPlan) -> u64 {
     )
 }
 
-fn apply(app: &AppCoordinator, plan: ImportPlan, read: Vec<ReadProfile>) {
+pub(crate) fn apply(app: &AppCoordinator, plan: ImportPlan, read: Vec<ReadProfile>) {
     let _serial = crate::telemetry::test_client::serial();
     apply_counted(app, plan, read, None);
 }
 
-fn apply_counted(
+pub(crate) fn apply_counted(
     app: &AppCoordinator,
     plan: ImportPlan,
     read: Vec<ReadProfile>,
@@ -78,7 +80,7 @@ fn apply_counted(
     }
 }
 
-fn settle(app: &AppCoordinator) {
+pub(super) fn settle(app: &AppCoordinator) {
     for _ in 0..80 {
         app.pump();
         app.poll_parked();
@@ -86,11 +88,11 @@ fn settle(app: &AppCoordinator) {
     }
 }
 
-fn stage(app: &AppCoordinator, key: &str) -> ardia_ui::host_data::ImportStage {
+pub(crate) fn stage(app: &AppCoordinator, key: &str) -> ardia_ui::host_data::ImportStage {
     app.import_progress().unwrap().stage(key).cloned().unwrap()
 }
 
-fn history_rows(rows: usize) -> ReadProfile {
+pub(super) fn history_rows(rows: usize) -> ReadProfile {
     ReadProfile {
         history: Some(Ok((0..rows)
             .map(|n| HistoryEntry {
@@ -326,6 +328,200 @@ fn history_counts_only_rows_the_engine_keeps_and_a_failed_batch_shows() {
 }
 
 #[test]
+fn pinned_tabs_that_failed_never_borrow_the_count_of_the_open_tabs() {
+    let app = coordinator(|_| {});
+    let read = ReadProfile {
+        tabs: Some(Ok(vec![ImportedTab {
+            url: "https://open.example/".into(),
+            ..Default::default()
+        }])),
+        refused: vec!["pinnedTabs"],
+        ..ReadProfile::default()
+    };
+    apply(&app, chrome(&["tabs", "pinnedTabs"]), vec![read]);
+    assert_eq!(stage(&app, "tabs").done, 1);
+    let pinned = stage(&app, "pinnedTabs");
+    assert!(matches!(pinned.state, StageState::Failed(_)));
+    assert_eq!(pinned.done, 0);
+}
+
+fn dia_sidebar_read(kinds: &[&str]) -> ReadProfile {
+    let tab = |url: &str| ImportedTab {
+        url: url.into(),
+        ..ImportedTab::default()
+    };
+    let mut space = SpaceSuggestion {
+        id: "home".into(),
+        ..SpaceSuggestion::default()
+    };
+    if kinds.contains(&"tabs") {
+        space.tabs = vec![tab("https://open.example/")];
+    }
+    if kinds.contains(&"pinnedTabs") {
+        space.pinned = vec![
+            link("https://row-a.example/"),
+            link("https://row-b.example/"),
+            PinNode {
+                title: "Folder".into(),
+                children: vec![link("https://nested.example/")],
+                ..PinNode::default()
+            },
+        ];
+    }
+    if kinds.contains(&"favorites") {
+        space.favorites = vec![tab("https://fav-a.example/"), tab("https://fav-b.example/")];
+    }
+    ReadProfile {
+        name: "Home".into(),
+        dia_spaces: Some((vec![space], None)),
+        ..ReadProfile::default()
+    }
+}
+
+#[test]
+fn every_kind_of_tab_keeps_its_own_count_when_a_second_dia_profile_is_refused() {
+    let counts = [("tabs", 1), ("pinnedTabs", 3), ("favorites", 2)];
+    let choices: [&'static [&'static str]; 6] = [
+        &["pinnedTabs"],
+        &["favorites"],
+        &["tabs"],
+        &["tabs", "pinnedTabs"],
+        &["pinnedTabs", "favorites"],
+        &["tabs", "pinnedTabs", "favorites"],
+    ];
+    for kinds in choices {
+        for refused in [true, false] {
+            let mut read = vec![dia_sidebar_read(kinds)];
+            if refused {
+                read.push(ReadProfile {
+                    name: "Work".into(),
+                    refused: kinds.to_vec(),
+                    ..ReadProfile::default()
+                });
+            }
+            let app = coordinator(|_| {});
+            apply(&app, plan_for("dia", "home", kinds), read);
+            for (kind, count) in counts.into_iter().filter(|(kind, _)| kinds.contains(kind)) {
+                let stage = stage(&app, kind);
+                assert_eq!(stage.done, count, "{kind} of {kinds:?}");
+                assert_eq!(matches!(stage.state, StageState::Failed(_)), refused);
+            }
+            let progress = app.import_progress().unwrap();
+            let shown = [
+                ("tabs", "1 tab"),
+                ("pinnedTabs", "3 pinned tabs"),
+                ("favorites", "2 favorites"),
+            ]
+            .into_iter()
+            .filter(|(kind, _)| !refused && kinds.contains(kind))
+            .map(|(_, line)| line)
+            .collect::<Vec<_>>();
+            assert_eq!(ardia_ui::import::summary(&progress), shown, "{kinds:?}");
+        }
+    }
+}
+
+#[test]
+fn pinned_tabs_that_arrived_are_not_credited_to_the_open_tabs_that_failed() {
+    let app = coordinator(|_| {});
+    let mut read = dia_sidebar_read(&["pinnedTabs"]);
+    read.refused = vec!["tabs"];
+    apply(
+        &app,
+        plan_for("dia", "home", &["tabs", "pinnedTabs"]),
+        vec![read],
+    );
+    assert_eq!(stage(&app, "tabs").done, 0);
+    let pinned = stage(&app, "pinnedTabs");
+    assert_eq!((pinned.done, pinned.state), (3, StageState::Done));
+    let progress = app.import_progress().unwrap();
+    assert_eq!(ardia_ui::import::summary(&progress), ["3 pinned tabs"]);
+}
+
+#[test]
+fn a_refused_batch_of_tabs_fails_only_the_kind_it_held() {
+    let kinds = ["tabs", "pinnedTabs"];
+    let run = |app: &AppCoordinator, kinds: &[&str]| {
+        apply(
+            app,
+            plan_for("dia", "home", kinds),
+            vec![dia_sidebar_read(kinds)],
+        );
+    };
+    for (already, lost, kept) in [
+        (None, "pinnedTabs", "tabs"),
+        (Some("pinnedTabs"), "tabs", "pinnedTabs"),
+    ] {
+        let app = coordinator(|_| {});
+        if let Some(kind) = already {
+            run(&app, &[kind]);
+        }
+        app.bridge.lock().import_batches_refused = 1;
+        run(&app, &kinds);
+        assert_eq!(app.bridge.lock().import_batches_refused, 0);
+        let state = stage(&app, lost).state;
+        assert!(matches!(state, StageState::Failed(_)), "{lost}: {state:?}");
+        assert_eq!(stage(&app, kept).state, StageState::Done, "{kept}");
+    }
+}
+
+#[test]
+fn spaces_without_tabs_count_as_brought_over_when_the_rest_failed() {
+    let space = |id: &str| SpaceSuggestion {
+        id: id.into(),
+        name: id.into(),
+        ..SpaceSuggestion::default()
+    };
+    let app = coordinator(|_| {});
+    let read = ReadProfile {
+        name: "Default".into(),
+        spaces: Some(Ok(vec![space("Reading"), space("Travel")])),
+        history: Some(Err("damaged".into())),
+        ..ReadProfile::default()
+    };
+    apply(
+        &app,
+        plan_for("arc", "home", &["spaces", "history"]),
+        vec![read],
+    );
+    assert!(matches!(
+        stage(&app, "history").state,
+        StageState::Failed(_)
+    ));
+    let names = |name: &str| {
+        let state = app.store().snapshot();
+        state.profiles.values().any(|p| p.name == name)
+    };
+    assert!(names("Reading") && names("Travel"));
+    assert_eq!(stage(&app, "spaces").done, 2);
+}
+
+#[test]
+fn pins_from_a_browser_without_a_pinned_choice_count_as_its_tabs() {
+    for grouped in [false, true] {
+        let app = coordinator(|_| {});
+        let tab = |url: &str, pinned: bool| ImportedTab {
+            url: url.into(),
+            pinned,
+            ..ImportedTab::default()
+        };
+        let read = ReadProfile {
+            tabs: Some(Ok(vec![
+                tab("https://pin.example/", true),
+                tab("https://open.example/", false),
+            ])),
+            tab_groups: grouped
+                .then(ImportedTabGroup::default)
+                .into_iter()
+                .collect(),
+            ..ReadProfile::default()
+        };
+        apply(&app, chrome(&["tabs"]), vec![read]);
+        assert_eq!(stage(&app, "tabs").done, 2, "grouped: {grouped}");
+    }
+}
+
+#[test]
 fn history_counts_each_new_page_once_and_skips_pages_already_in_history() {
     let app = coordinator(|engine| {
         engine.set_service_handler("ac_history_import", |_, _| Ok(json!({ "ok": true })));
@@ -340,6 +536,7 @@ fn history_counts_each_new_page_once_and_skips_pages_already_in_history() {
             visits: 1,
             last_visit: 1,
             visit_times: Vec::new(),
+            earlier_visit: None,
         }],
     });
     let mut read = history_rows(3);
@@ -463,184 +660,6 @@ fn a_deselected_dia_profile_stays_out_when_a_chosen_one_has_vanished() {
         "{:?}",
         read.iter().map(|r| r.name.as_str()).collect::<Vec<_>>()
     );
-}
-
-#[cfg(target_os = "macos")]
-#[test]
-fn firefox_notes_the_container_and_private_cookies_it_left_behind() {
-    let plan = plan_for(
-        "firefox",
-        "home/Library/Application Support/Firefox/Profiles/abcd1234.default-release",
-        &["cookies"],
-    );
-    let read = read_plan(&plan, None, &AtomicBool::new(false)).unwrap();
-    assert!(
-        read[0]
-            .notes
-            .contains(&"3 cookies from containers or private windows weren't imported.".to_owned()),
-        "{:?}",
-        read[0].notes
-    );
-}
-
-#[cfg(target_os = "macos")]
-fn zen_main(kinds: &[&str]) -> ImportPlan {
-    let root = fixture("home/Library/Application Support/zen");
-    let zen = crate::import::definition("zen").unwrap();
-    let main = crate::import::firefox_profiles(zen, &root)
-        .into_iter()
-        .find(|p| p.is_default)
-        .unwrap();
-    ImportPlan {
-        source_id: "zen".into(),
-        source_name: "Zen".into(),
-        profiles: vec![main],
-        kinds: kinds.iter().map(|k| (*k).to_owned()).collect(),
-        ..Default::default()
-    }
-}
-
-#[cfg(target_os = "macos")]
-#[test]
-fn zen_with_every_space_unchecked_imports_no_space() {
-    let mut plan = zen_main(&["tabs", "spaces", "pinnedTabs"]);
-    plan.spaces_chosen = true;
-    let read = read_plan(&plan, None, &AtomicBool::new(false)).unwrap();
-    assert!(
-        read[0]
-            .spaces
-            .as_ref()
-            .unwrap()
-            .as_ref()
-            .unwrap()
-            .is_empty()
-    );
-}
-
-#[cfg(target_os = "macos")]
-#[test]
-fn zen_essentials_alone_still_come_over() {
-    let plan = zen_main(&["favorites"]);
-    let read = read_plan(&plan, None, &AtomicBool::new(false)).unwrap();
-    let app = coordinator(|_| {});
-    let before = app.store().snapshot().profile_order.len();
-    apply(&app, plan, read);
-    let favorites = stage(&app, "favorites");
-    assert!(favorites.done > 0, "{favorites:?}");
-    assert_eq!(app.store().snapshot().profile_order.len(), before);
-}
-
-#[cfg(target_os = "macos")]
-#[test]
-fn undecryptable_secrets_fail_the_kind_or_leave_a_note() {
-    use crate::import_readers::chromium_secrets::Outcome;
-    let mut read = ReadProfile::default();
-    let none: Outcome<u8> = Outcome {
-        items: Vec::new(),
-        undecryptable: 3,
-    };
-    assert!(read::chromium::decrypted(none, "password", "Chrome", &mut read).is_err());
-    let some = Outcome {
-        items: vec![1u8],
-        undecryptable: 1,
-    };
-    assert_eq!(
-        read::chromium::decrypted(some, "cookie", "Chrome", &mut read).unwrap(),
-        vec![1]
-    );
-    assert_eq!(
-        read.notes,
-        vec!["1 cookie couldn't be decrypted.".to_owned()]
-    );
-    assert_eq!(read.secrets_left, 2);
-
-    let secrets: Value =
-        serde_json::from_slice(&std::fs::read(fixture("secrets.json")).unwrap()).unwrap();
-    let key = crate::import_readers::chromium_secrets::derive_key(
-        secrets["chromiumSafeStorageSecret"]
-            .as_str()
-            .unwrap()
-            .as_bytes(),
-    );
-    let read = read_plan_with(
-        &chrome(&["passwords"]),
-        None,
-        &AtomicBool::new(false),
-        Some(key),
-    )
-    .unwrap();
-    assert!(
-        read[0]
-            .notes
-            .contains(&"1 password couldn't be decrypted.".to_owned()),
-        "{:?}",
-        read[0].notes
-    );
-}
-
-#[cfg(target_os = "macos")]
-#[test]
-fn chrome_addresses_come_over_without_the_key_and_cards_with_it() {
-    let landed = Arc::new(parking_lot::Mutex::new(Vec::new()));
-    let seen = Arc::clone(&landed);
-    let app = coordinator(move |engine| {
-        engine.set_service_handler("ac_autofill_import", move |_, args| {
-            let count = |key: &str| args[key].as_array().map_or(0, Vec::len);
-            seen.lock().push((count("addresses"), count("cards")));
-            Ok(json!({ "addresses": count("addresses"), "cards": count("cards") }))
-        });
-    });
-    let mut plan = chrome(&["autofill"]);
-    plan.without_key = true;
-    assert!(!needs_unlock(&plan));
-    assert!(needs_unlock(&chrome(&["autofill"])));
-    let read = read_plan(&plan, None, &AtomicBool::new(false)).unwrap();
-    assert!(
-        read[0].notes.iter().any(|n| n.contains("3 saved cards")),
-        "{:?}",
-        read[0].notes
-    );
-    apply(&app, plan, read);
-    assert_eq!(*landed.lock(), vec![(3, 0)]);
-    let progress = app.import_progress().unwrap();
-    assert_eq!(progress.addresses, 3);
-    assert_eq!(progress.stage("autofill").unwrap().done, 3);
-}
-
-#[cfg(target_os = "macos")]
-#[test]
-fn arc_on_duckduckgo_makes_it_the_search_engine_unless_one_was_chosen() {
-    use ardia_ui::host_data::EngineChoice;
-    let arc = || {
-        plan_for(
-            "arc",
-            "home/Library/Application Support/Arc/User Data/Default",
-            &["extensions"],
-        )
-    };
-    let read =
-        || read_plan_reading(&arc(), None, &AtomicBool::new(false), None, false, &|| None).unwrap();
-    assert_eq!(
-        read()[0].search_engine.as_ref().map(|e| e.name.as_str()),
-        Some("DuckDuckGo")
-    );
-    let app = coordinator(|_| {});
-    apply(&app, arc(), read());
-    assert_eq!(app.store().snapshot().settings.search_engine, "duckduckgo");
-    let notice = app.import_progress().unwrap().search_engine.unwrap();
-    assert!(!notice.offered);
-    assert_eq!(notice.name, "DuckDuckGo");
-
-    let app = coordinator(|_| {});
-    app.dispatch_quietly(ardia_state::Action::UpdateSettings {
-        patch: ardia_state::settings::SettingsPatch::new().set("searchEngine", "kagi"),
-        from_sync: false,
-    });
-    apply(&app, arc(), read());
-    assert_eq!(app.store().snapshot().settings.search_engine, "kagi");
-    let notice = app.import_progress().unwrap().search_engine.unwrap();
-    assert!(notice.offered);
-    assert_eq!(notice.choice, EngineChoice::Known("duckduckgo".into()));
 }
 
 fn engine_read(engine: ImportedSearchEngine) -> Vec<ReadProfile> {
@@ -837,94 +856,12 @@ fn reimporting_arcs_archive_with_fractional_times_adds_nothing_new() {
         spaces: &spaces,
         named: &named,
         fallback: target,
+        picked: None,
     };
     assert_eq!(app.import_arc_archive(&archive, &homes).tabs, 1);
     let again = app.import_arc_archive(&archive, &homes);
     assert_eq!((again.tabs, again.already), (0, 1));
     assert_eq!(app.store().snapshot().closed.cleaned_tabs.len(), 1);
-}
-
-#[cfg(target_os = "macos")]
-#[test]
-fn cookies_count_what_the_engine_imported() {
-    let _client = crate::telemetry::test_client::start(true);
-    let on = ardia_telemetry::consent_now();
-    ardia_telemetry::counts::take(on.as_ref());
-    let app = coordinator(|engine| {
-        engine.set_service_handler("ac_cookies_import", |_, args| {
-            let sent = args["cookies"].as_array().map_or(0, Vec::len);
-            Ok(json!({ "imported": sent - 1, "rejected": 1, "existing": 0 }))
-        });
-    });
-    let cookie = |name: &str| crate::import_readers::chromium_secrets::Cookie {
-        domain: ".example.com".into(),
-        name: name.into(),
-        value: zeroize::Zeroizing::new("v".into()),
-        path: "/".into(),
-        created: None,
-        expires: None,
-        last_access: None,
-        secure: true,
-        http_only: false,
-        same_site: "lax",
-        priority: "medium",
-        source_scheme: "secure",
-        source_port: 443,
-        partition: None,
-    };
-    let read = vec![ReadProfile {
-        cookies: Some(Ok(vec![cookie("a"), cookie("b"), cookie("c")])),
-        ..ReadProfile::default()
-    }];
-    apply_counted(&app, chrome(&["cookies"]), read, on.clone());
-    assert_eq!(stage(&app, "cookies").done, 2);
-    let taken = ardia_telemetry::counts::take(on.as_ref());
-    assert_eq!(taken.get("import_cookies_rejected"), Some(&json!(1)));
-}
-
-#[cfg(target_os = "macos")]
-#[test]
-fn decrypted_cookies_reach_the_engine_only_through_a_secret_call() {
-    let (app, mock) = coordinator_and_engine(|engine| {
-        engine.set_service_handler("ac_cookies_import", |_, args| {
-            let sent = args["cookies"].as_array().map_or(0, Vec::len);
-            Ok(json!({ "imported": sent }))
-        });
-    });
-    let read = vec![ReadProfile {
-        cookies: Some(Ok(vec![crate::import_readers::chromium_secrets::Cookie {
-            domain: ".example.com".into(),
-            name: "session".into(),
-            value: zeroize::Zeroizing::new("cookie-secret-value".into()),
-            path: "/".into(),
-            created: None,
-            expires: None,
-            last_access: None,
-            secure: true,
-            http_only: true,
-            same_site: "lax",
-            priority: "medium",
-            source_scheme: "secure",
-            source_port: 443,
-            partition: None,
-        }])),
-        ..ReadProfile::default()
-    }];
-    apply(&app, chrome(&["cookies"]), read);
-    assert_eq!(stage(&app, "cookies").done, 1);
-    let sent: Vec<Value> = mock
-        .calls()
-        .into_iter()
-        .filter_map(|call| match call {
-            ardia_engine::mock::MockCall::Service { name, args, .. }
-                if name == "ac_cookies_import" =>
-            {
-                Some(args)
-            }
-            _ => None,
-        })
-        .collect();
-    assert_eq!(sent, vec![json!("<secret>")]);
 }
 
 #[test]
@@ -1205,7 +1142,7 @@ fn pinned_folder_dedupes_same_url_across_nested_folders() {
                 children: vec![
                     PinNode {
                         title: "Same Again".into(),
-                        url: Some("https://dup.example/#frag".into()),
+                        url: Some("https://dup.example#".into()),
                         ..PinNode::default()
                     },
                     PinNode {
@@ -1468,6 +1405,107 @@ fn open_store_pages_preserves_order_with_new_tab_position_top() {
             "https://store-a.example/",
             "https://store-b.example/",
             "https://store-c.example/",
+        ]
+    );
+}
+
+fn open_tab(url: &str) -> IncomingTab {
+    IncomingTab {
+        url: url.into(),
+        title: url.into(),
+        custom_title: None,
+        pin: None,
+        split_id: None,
+    }
+}
+
+fn link(url: &str) -> PinNode {
+    PinNode {
+        title: url.into(),
+        url: Some(url.into()),
+        ..PinNode::default()
+    }
+}
+
+fn imported_urls(app: &AppCoordinator, ids: &[ardia_state::TabId]) -> Vec<String> {
+    let state = app.store().snapshot();
+    ids.iter().map(|id| state.tabs[id].url.clone()).collect()
+}
+
+#[test]
+fn a_tab_batch_keeps_every_screen_of_a_web_app_and_skips_true_duplicates() {
+    let app = coordinator(|_| {});
+    let profile = app.store().snapshot().last_active_profile();
+    let first = app.import_tab_list(
+        &profile,
+        &[open_tab("https://mail.example/mail/u/0/#inbox")],
+        None,
+        false,
+    );
+    assert_eq!(first.len(), 1);
+    let batch = [
+        "https://mail.example/mail/u/0/#inbox",
+        "https://mail.example/mail/u/0/#spam",
+        "https://mail.example/mail/u/0#spam",
+        "https://search.example/find?q=/",
+        "https://search.example/find?q=",
+        "https://docs.example/page/",
+        "https://docs.example/page#",
+    ]
+    .map(open_tab);
+    let made = app.import_tab_list(&profile, &batch, None, false);
+    assert_eq!(
+        imported_urls(&app, &made),
+        [
+            "https://mail.example/mail/u/0/#spam",
+            "https://search.example/find?q=/",
+            "https://search.example/find?q=",
+            "https://docs.example/page/",
+        ]
+    );
+}
+
+#[test]
+fn a_pinned_folder_keeps_every_screen_of_a_web_app_and_skips_true_duplicates() {
+    let app = coordinator(|_| {});
+    let profile = app.store().snapshot().last_active_profile();
+    let folder = PinNode {
+        title: "Mail".into(),
+        children: vec![
+            link("https://mail.example/mail/u/0/#inbox"),
+            link("https://mail.example/mail/u/0/#spam"),
+            PinNode {
+                title: "Nested".into(),
+                children: vec![
+                    link("https://mail.example/mail/u/0#inbox"),
+                    link("https://search.example/find?q=/"),
+                    link("https://search.example/find?q="),
+                    link("https://docs.example/page/"),
+                    link("https://docs.example/page#"),
+                ],
+                ..PinNode::default()
+            },
+        ],
+        ..PinNode::default()
+    };
+    let (tabs, _) = app.import_folder_tree(&profile, &folder, true, &mut 0);
+    assert_eq!(tabs, 5);
+    let state = app.store().snapshot();
+    let mut urls: Vec<&str> = state
+        .tabs
+        .values()
+        .filter(|t| t.profile_id == profile && t.url.contains(".example/"))
+        .map(|t| t.url.as_str())
+        .collect();
+    urls.sort_unstable();
+    assert_eq!(
+        urls,
+        [
+            "https://docs.example/page/",
+            "https://mail.example/mail/u/0/#inbox",
+            "https://mail.example/mail/u/0/#spam",
+            "https://search.example/find?q=",
+            "https://search.example/find?q=/",
         ]
     );
 }

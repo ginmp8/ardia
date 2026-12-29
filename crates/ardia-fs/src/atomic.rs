@@ -5,7 +5,10 @@ use std::os::fd::{AsFd, AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 
+use crate::platform::atomic as platform;
 use crate::posix;
+
+pub use platform::{clone_file_at, copy_fd, directory_path};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CopyMode {
@@ -13,7 +16,7 @@ pub enum CopyMode {
     PreserveMetadata,
 }
 
-fn c_os_str(text: &OsStr) -> io::Result<CString> {
+pub(crate) fn c_os_str(text: &OsStr) -> io::Result<CString> {
     CString::new(text.as_bytes()).map_err(|_| io::Error::from_raw_os_error(libc::EINVAL))
 }
 
@@ -25,7 +28,7 @@ fn owned_fd(fd: libc::c_int) -> io::Result<OwnedFd> {
     }
 }
 
-fn check_zero(result: libc::c_int) -> io::Result<()> {
+pub(crate) fn check_zero(result: libc::c_int) -> io::Result<()> {
     if result == 0 {
         Ok(())
     } else {
@@ -145,39 +148,53 @@ impl Drop for DirectoryStream {
     }
 }
 
+impl DirectoryStream {
+    fn open(dir: impl AsFd) -> io::Result<Self> {
+        let copy = owned_fd(posix::listing_copy(dir.as_fd().as_raw_fd()))?;
+        let stream = unsafe { libc::fdopendir(copy.as_raw_fd()) };
+        let stream =
+            DirectoryStream(std::ptr::NonNull::new(stream).ok_or_else(io::Error::last_os_error)?);
+        let _ = copy.into_raw_fd();
+        Ok(stream)
+    }
+
+    fn names_matching(
+        &mut self,
+        limit: usize,
+        mut keep: impl FnMut(&OsStr) -> bool,
+    ) -> io::Result<Vec<OsString>> {
+        let mut names = Vec::new();
+        while names.len() < limit {
+            posix::clear_errno();
+            let entry = unsafe { libc::readdir(self.0.as_ptr()) };
+            if entry.is_null() {
+                let problem = io::Error::last_os_error();
+                if problem.raw_os_error().is_some_and(|code| code != 0) {
+                    return Err(problem);
+                }
+                break;
+            }
+            let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
+            if name.to_bytes() != b"." && name.to_bytes() != b".." {
+                let entry_name = OsStr::from_bytes(name.to_bytes());
+                if keep(entry_name) {
+                    names.push(entry_name.to_owned());
+                }
+            }
+        }
+        Ok(names)
+    }
+}
+
 pub fn read_dir_names_matching(
     dir: impl AsFd,
     limit: usize,
-    mut keep: impl FnMut(&OsStr) -> bool,
+    keep: impl FnMut(&OsStr) -> bool,
 ) -> io::Result<Vec<OsString>> {
     if limit == 0 {
         return Ok(Vec::new());
     }
-    let copy = owned_fd(posix::listing_copy(dir.as_fd().as_raw_fd()))?;
-    let stream = unsafe { libc::fdopendir(copy.as_raw_fd()) };
-    let stream =
-        DirectoryStream(std::ptr::NonNull::new(stream).ok_or_else(io::Error::last_os_error)?);
-    let _ = copy.into_raw_fd();
-    let mut names = Vec::new();
-    while names.len() < limit {
-        posix::clear_errno();
-        let entry = unsafe { libc::readdir(stream.0.as_ptr()) };
-        if entry.is_null() {
-            let problem = io::Error::last_os_error();
-            if problem.raw_os_error().is_some_and(|code| code != 0) {
-                return Err(problem);
-            }
-            break;
-        }
-        let name = unsafe { CStr::from_ptr((*entry).d_name.as_ptr()) };
-        if name.to_bytes() != b"." && name.to_bytes() != b".." {
-            let entry_name = OsStr::from_bytes(name.to_bytes());
-            if keep(entry_name) {
-                names.push(entry_name.to_owned());
-            }
-        }
-    }
-    Ok(names)
+    DirectoryStream::open(dir)?.names_matching(limit, keep)
 }
 
 pub fn read_dir_names_limited(dir: impl AsFd, limit: usize) -> io::Result<Vec<OsString>> {
@@ -244,37 +261,6 @@ pub fn rename_at(
     )
 }
 
-#[cfg(target_os = "macos")]
-fn rename_excl_cstr(from_dir: RawFd, from: &CStr, to_dir: RawFd, to: &CStr) -> io::Result<()> {
-    check_zero(unsafe {
-        libc::renameatx_np(
-            from_dir,
-            from.as_ptr(),
-            to_dir,
-            to.as_ptr(),
-            libc::RENAME_EXCL,
-        )
-    })
-}
-
-#[cfg(target_os = "linux")]
-fn rename_excl_cstr(from_dir: RawFd, from: &CStr, to_dir: RawFd, to: &CStr) -> io::Result<()> {
-    check_zero(unsafe {
-        libc::renameat2(
-            from_dir,
-            from.as_ptr(),
-            to_dir,
-            to.as_ptr(),
-            libc::RENAME_NOREPLACE,
-        )
-    })
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
-fn rename_excl_cstr(_from_dir: RawFd, _from: &CStr, _to_dir: RawFd, _to: &CStr) -> io::Result<()> {
-    Err(io::Error::from_raw_os_error(libc::ENOTSUP))
-}
-
 pub fn rename_excl_raw(
     from_dir: RawFd,
     from: impl AsRef<OsStr>,
@@ -283,7 +269,7 @@ pub fn rename_excl_raw(
 ) -> io::Result<()> {
     let from = c_os_str(from.as_ref())?;
     let to = c_os_str(to.as_ref())?;
-    rename_excl_cstr(from_dir, &from, to_dir, &to)
+    platform::rename_excl_cstr(from_dir, &from, to_dir, &to)
 }
 
 pub fn rename_excl_at(
@@ -298,117 +284,6 @@ pub fn rename_excl_at(
         to_dir.as_fd().as_raw_fd(),
         to,
     )
-}
-
-#[cfg(target_os = "macos")]
-pub fn directory_path(fd: impl AsFd) -> Option<PathBuf> {
-    let mut buffer = vec![0u8; libc::PATH_MAX as usize];
-    if unsafe { libc::fcntl(fd.as_fd().as_raw_fd(), libc::F_GETPATH, buffer.as_mut_ptr()) } != 0 {
-        return None;
-    }
-    let end = buffer.iter().position(|b| *b == 0)?;
-    Some(PathBuf::from(OsStr::from_bytes(&buffer[..end])))
-}
-
-#[cfg(not(target_os = "macos"))]
-pub fn directory_path(fd: impl AsFd) -> Option<PathBuf> {
-    std::fs::read_link(format!("/proc/self/fd/{}", fd.as_fd().as_raw_fd())).ok()
-}
-
-#[cfg(target_os = "macos")]
-pub fn clone_file_at(
-    from: impl AsFd,
-    to_dir: impl AsFd,
-    to_name: impl AsRef<OsStr>,
-) -> io::Result<()> {
-    let to_name = c_os_str(to_name.as_ref())?;
-    check_zero(unsafe {
-        libc::fclonefileat(
-            from.as_fd().as_raw_fd(),
-            to_dir.as_fd().as_raw_fd(),
-            to_name.as_ptr(),
-            0,
-        )
-    })
-}
-
-#[cfg(not(target_os = "macos"))]
-pub fn clone_file_at(
-    _from: impl AsFd,
-    _to_dir: impl AsFd,
-    _to_name: impl AsRef<OsStr>,
-) -> io::Result<()> {
-    Err(io::Error::from_raw_os_error(libc::ENOTSUP))
-}
-
-#[cfg(target_os = "macos")]
-pub fn copy_fd(from: impl AsFd, to: impl AsFd, mode: CopyMode) -> io::Result<()> {
-    let from_fd = from.as_fd().as_raw_fd();
-    if unsafe { libc::lseek(from_fd, 0, libc::SEEK_SET) } < 0 {
-        return Err(io::Error::last_os_error());
-    }
-    let flags = match mode {
-        CopyMode::DataOnly => libc::COPYFILE_DATA,
-        CopyMode::PreserveMetadata => {
-            libc::COPYFILE_DATA | libc::COPYFILE_STAT | libc::COPYFILE_XATTR
-        }
-    };
-    check_zero(unsafe {
-        libc::fcopyfile(from_fd, to.as_fd().as_raw_fd(), std::ptr::null_mut(), flags)
-    })
-}
-
-#[cfg(not(target_os = "macos"))]
-pub fn copy_fd(from: impl AsFd, to: impl AsFd, mode: CopyMode) -> io::Result<()> {
-    let from_fd = from.as_fd().as_raw_fd();
-    let to_fd = to.as_fd().as_raw_fd();
-    let mut buffer = vec![0u8; 64 * 1024];
-    let mut offset: libc::off_t = 0;
-    loop {
-        let read =
-            unsafe { libc::pread(from_fd, buffer.as_mut_ptr().cast(), buffer.len(), offset) };
-        if read < 0 {
-            let err = io::Error::last_os_error();
-            if err.kind() == io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(err);
-        }
-        if read == 0 {
-            break;
-        }
-        let count = read as usize;
-        let mut written = 0;
-        while written < count {
-            let n = unsafe {
-                libc::write(
-                    to_fd,
-                    buffer[written..count].as_ptr().cast(),
-                    count - written,
-                )
-            };
-            if n < 0 {
-                let err = io::Error::last_os_error();
-                if err.kind() == io::ErrorKind::Interrupted {
-                    continue;
-                }
-                return Err(err);
-            }
-            if n == 0 {
-                return Err(io::Error::new(io::ErrorKind::WriteZero, "short write"));
-            }
-            written += n as usize;
-        }
-        offset = offset
-            .checked_add(read as libc::off_t)
-            .ok_or_else(|| io::Error::from_raw_os_error(libc::EOVERFLOW))?;
-    }
-    if mode == CopyMode::PreserveMetadata
-        && let Ok(info) = fstat(from.as_fd())
-    {
-        let _ = unsafe { libc::fchmod(to_fd, info.st_mode & 0o777) };
-    }
-    Ok(())
 }
 
 pub fn copy_file_at(
@@ -528,6 +403,22 @@ mod tests {
             fstat_at(&root, "sub").unwrap_err().kind(),
             io::ErrorKind::NotFound
         );
+    }
+
+    #[test]
+    fn a_failing_directory_read_is_an_error_not_a_short_listing() {
+        let dir = tempfile::tempdir().unwrap();
+        for index in 0..600 {
+            std::fs::write(dir.path().join(format!("entry-{index}")), b"1").unwrap();
+        }
+        let folder = open_dir(dir.path()).unwrap();
+        assert_eq!(read_dir_names(&folder).unwrap().len(), 600);
+
+        let mut stream = DirectoryStream::open(&folder).unwrap();
+        let null = File::open("/dev/null").unwrap();
+        let under = unsafe { libc::dirfd(stream.0.as_ptr()) };
+        assert_eq!(unsafe { libc::dup2(null.as_raw_fd(), under) }, under);
+        assert!(stream.names_matching(usize::MAX, |_| true).is_err());
     }
 
     #[test]

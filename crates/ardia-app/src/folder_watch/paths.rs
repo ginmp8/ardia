@@ -1,4 +1,8 @@
-use std::path::{Path, PathBuf};
+mod platform;
+
+use std::path::{Path, PathBuf, is_separator};
+
+pub type OnChange = Box<dyn Fn(Vec<String>) + Send + Sync>;
 
 pub fn resolved(path: &str) -> String {
     std::fs::canonicalize(path)
@@ -7,29 +11,17 @@ pub fn resolved(path: &str) -> String {
         .unwrap_or_else(|| trimmed(path).to_owned())
 }
 
-fn separated(rest: &str) -> bool {
-    rest.starts_with('/') || (cfg!(windows) && rest.starts_with('\\'))
-}
-
 pub(super) fn trimmed(path: &str) -> &str {
-    if cfg!(windows) {
-        let trimmed = path.trim_end_matches(['/', '\\']);
-        let original = Path::new(path);
-        if trimmed.len() < path.len() && original.has_root() && original.parent().is_none() {
-            return &path[..trimmed.len() + 1];
-        }
-        trimmed
-    } else {
-        path.trim_end_matches('/')
+    let trimmed = path.trim_end_matches(is_separator);
+    if trimmed.len() < path.len() && platform::keeps_its_separator(Path::new(path)) {
+        return &path[..trimmed.len() + 1];
     }
+    trimmed
 }
 
 fn is_below(path: &str, ancestor: &str) -> bool {
     path.strip_prefix(ancestor).is_some_and(|rest| {
-        !rest.is_empty()
-            && (separated(rest)
-                || ancestor.ends_with('/')
-                || (cfg!(windows) && ancestor.ends_with('\\')))
+        !rest.is_empty() && (rest.starts_with(is_separator) || ancestor.ends_with(is_separator))
     })
 }
 
@@ -42,6 +34,7 @@ pub(super) struct Root {
     pub(super) watched: PathBuf,
     pub(super) real: PathBuf,
     pub(super) stream: PathBuf,
+    pub(super) name_only: bool,
 }
 
 impl Root {
@@ -52,7 +45,34 @@ impl Root {
             stream,
             real,
             watched,
+            name_only: false,
         }
+    }
+
+    pub(super) fn name_only(watched: PathBuf) -> Root {
+        let (Some(folder), Some(name)) = (watched.parent(), watched.file_name()) else {
+            return Root::new(watched);
+        };
+        let (stream, folder) = existing_ancestor(folder);
+        Root {
+            stream,
+            real: folder.join(name),
+            watched,
+            name_only: true,
+        }
+    }
+
+    pub(super) fn again(&self) -> Root {
+        if self.name_only {
+            Root::name_only(self.watched.clone())
+        } else {
+            Root::new(self.watched.clone())
+        }
+    }
+
+    pub(super) fn list(paths: Vec<String>, names: Vec<PathBuf>) -> Vec<Root> {
+        let names = names.into_iter().map(Root::name_only);
+        paths.into_iter().map(Root::new).chain(names).collect()
     }
 }
 
@@ -66,7 +86,7 @@ fn existing_ancestor(path: &Path) -> (PathBuf, PathBuf) {
     }
     let stream = std::fs::canonicalize(at)
         .ok()
-        .filter(|path| !cfg!(target_os = "macos") || path.to_str().is_some())
+        .filter(|path| platform::can_be_watched(path))
         .unwrap_or_else(|| at.to_path_buf());
     let rest = path.strip_prefix(at).unwrap_or(Path::new(""));
     let real = if rest.as_os_str().is_empty() {
@@ -109,8 +129,20 @@ const MOUNT: u32 = 0x40;
 const UNMOUNT: u32 = 0x80;
 pub(super) const REANCHOR_FLAGS: u32 = ROOT_CHANGED | MOUNT | UNMOUNT;
 const PASS_THROUGH_FLAGS: u32 = MUST_SCAN_SUB_DIRS | REANCHOR_FLAGS;
+pub(super) const ITEM_INODE_META_MOD: u32 = 0x0000_0400;
+const ITEM_FINDER_INFO_MOD: u32 = 0x0000_2000;
+const ITEM_CHANGE_OWNER: u32 = 0x0000_4000;
+pub(super) const ITEM_XATTR_MOD: u32 = 0x0000_8000;
+const METADATA_CHANGES: u32 =
+    ITEM_INODE_META_MOD | ITEM_FINDER_INFO_MOD | ITEM_CHANGE_OWNER | ITEM_XATTR_MOD;
+const ITEM_KINDS: u32 = 0x0001_0000 | 0x0002_0000 | 0x0004_0000 | 0x0010_0000 | 0x0020_0000;
+const OWN_EVENT: u32 = 0x0008_0000;
 
-fn root_matches(root: &Root, path: &Path, flags: u32) -> bool {
+pub(super) fn metadata_only(flags: u32) -> bool {
+    flags & METADATA_CHANGES != 0 && flags & !(METADATA_CHANGES | ITEM_KINDS | OWN_EVENT) == 0
+}
+
+pub(super) fn root_matches(root: &Root, path: &Path, flags: u32) -> bool {
     if !paths_touch(path, &root.real) {
         return false;
     }
@@ -135,7 +167,10 @@ pub(super) fn hits(roots: &[Root], changed: &[(PathBuf, u32)]) -> Vec<PathBuf> {
 pub(super) fn hit_paths(roots: &[Root], changed: &[(PathBuf, u32)]) -> Vec<PathBuf> {
     let mut out = Vec::new();
     for (path, flags) in changed {
-        if roots.iter().any(|root| root_matches(root, path, *flags)) && !out.contains(path) {
+        if !metadata_only(*flags)
+            && roots.iter().any(|root| root_matches(root, path, *flags))
+            && !out.contains(path)
+        {
             out.push(path.clone());
         }
     }

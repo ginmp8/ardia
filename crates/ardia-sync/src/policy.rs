@@ -1,3 +1,15 @@
+use ardia_state::sync_engine::Millis;
+
+const OTHERS_REMOVE_FIRST: Millis = 24 * 60 * 60_000;
+
+pub(crate) fn removal_wait(fills_the_trash: bool, usual: Millis) -> Millis {
+    if fills_the_trash {
+        usual.max(OTHERS_REMOVE_FIRST)
+    } else {
+        usual
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SyncPlatformPolicy {
     pub platform: ardia_state::platform_copy::Platform,
@@ -40,5 +52,16 @@ impl SyncPlatformPolicy {
             icloud_supported: false,
             folder_sync_supported: true,
         }
+    }
+}
+
+#[test]
+fn folder_sync_is_portable_and_icloud_requires_mac() {
+    use ardia_state::platform_copy::Platform;
+    for platform in [Platform::Mac, Platform::Linux, Platform::Windows] {
+        let policy = SyncPlatformPolicy::for_platform(platform);
+        assert_eq!(policy.platform, platform);
+        assert!(policy.folder_sync_supported);
+        assert_eq!(policy.icloud_supported, platform == Platform::Mac);
     }
 }

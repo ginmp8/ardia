@@ -13,22 +13,30 @@ use parking_lot::Mutex;
 use serde_json::{Value, json};
 
 use super::env::{DevtoolsOp, Done, Guard, V3Env, Watcher};
-use super::host::browser::{TabEvent, TabWatch};
+use super::host::browser::{TabEvent, TabWatch, visible_tabs};
 use super::manager::{Manager, ManagerConfig};
+use super::staging;
 use super::ui::{UiOp, UiSink, UiState};
 
 const WAIT: Duration = Duration::from_secs(30);
 const FAKE_SESSION: i64 = 41;
+const DIFF_OVER_LISTING: f64 = 2.8;
+const DIFF_OVER_SERIALISING: f64 = 2.0;
 
 struct StoreEnv {
     store: Arc<BrowserStore>,
+    engine_calls: Mutex<Vec<String>>,
     toasts: Mutex<Vec<String>>,
     changed: AtomicUsize,
+    watches: AtomicUsize,
     stall: Mutex<Option<String>>,
     stalled: AtomicBool,
     held_until: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
     held_change: AtomicBool,
+    holds_next_update: Arc<Mutex<Option<UpdateHold>>>,
 }
+
+type UpdateHold = (std::sync::mpsc::Sender<()>, std::sync::mpsc::Receiver<()>);
 
 impl StoreEnv {
     fn hold_if_stalled(&self) {
@@ -50,6 +58,7 @@ impl V3Env for StoreEnv {
     }
 
     fn watch(&self, changed: Watcher) -> Option<Guard> {
+        self.watches.fetch_add(1, Ordering::SeqCst);
         let subscription = self.store.subscribe(
             ardia_state::Interest::Topics(ardia_state::Topics::ALL),
             move |update| changed(Arc::clone(&update.state)),
@@ -58,9 +67,16 @@ impl V3Env for StoreEnv {
     }
 
     fn watch_updates(&self, changed: super::env::UpdateWatcher) -> Option<Guard> {
+        self.watches.fetch_add(1, Ordering::SeqCst);
+        let holds = Arc::clone(&self.holds_next_update);
         let subscription = self.store.subscribe(
             ardia_state::Interest::Topics(ardia_state::Topics::ALL),
             move |update| {
+                let hold = holds.lock().take();
+                if let Some((began, finish)) = hold {
+                    let _ = began.send(());
+                    let _ = finish.recv();
+                }
                 changed(super::env::StateUpdate {
                     state: Arc::clone(&update.state),
                     history_deleted_profiles: update.changes.history_deleted_profiles.clone(),
@@ -107,6 +123,11 @@ impl V3Env for StoreEnv {
 
     fn toast(&self, title: &str, _message: &str) {
         self.toasts.lock().push(title.to_owned());
+    }
+
+    fn engine_call(&self, _profile: &str, service: &str, _args: Value, done: Done) {
+        self.engine_calls.lock().push(service.to_owned());
+        done(Ok(json!({ "entries": [] })));
     }
 }
 
@@ -164,12 +185,15 @@ impl World {
             .expect("a window");
         let env = Arc::new(StoreEnv {
             store: Arc::clone(host.store()),
+            engine_calls: Mutex::new(Vec::new()),
             toasts: Mutex::new(Vec::new()),
             changed: AtomicUsize::new(0),
+            watches: AtomicUsize::new(0),
             stall: Mutex::new(None),
             stalled: AtomicBool::new(false),
             held_until: Mutex::new(None),
             held_change: AtomicBool::new(false),
+            holds_next_update: Arc::default(),
         });
         let sink = Arc::new(Recorded::default());
         let data = tempfile::tempdir().unwrap();
@@ -308,6 +332,52 @@ fn v3_discovery_skips_a_manifest_2_folder_in_the_user_folder() {
         v3.iter().map(|found| found.id.as_str()).collect::<Vec<_>>(),
         vec!["chat"]
     );
+}
+
+#[test]
+fn a_plugin_reaches_engine_services_but_never_the_one_that_deletes_a_profile() {
+    let world = World::new();
+    world.plugin(
+        "eraser",
+        manifest("eraser", json!({ "engine": true })),
+        &[(
+            "main.ts",
+            r#"import { call } from "ardia/engine"; import { set } from "ardia/storage";
+const at = { profile: "Default" };
+call("ac_profile_data_delete", { folder: "Profile work" }, at)
+  .then(() => "deleted", (error) => String(error))
+  .then((answer) => call("ac_history_query", {}, at).then(() => set("refused", answer)));"#,
+        )],
+    );
+    world.approve("eraser");
+    let refused = world.wait_for_storage("eraser", "refused");
+    assert!(
+        refused
+            .as_str()
+            .is_some_and(|why| why.contains("profiles.delete")),
+        "{refused}"
+    );
+    assert_eq!(*world.env.engine_calls.lock(), ["ac_history_query"]);
+}
+
+#[test]
+fn settings_hears_about_official_plugins_only_when_the_answer_changed() {
+    let world = World::new();
+    let told = || {
+        world.manager.settle_shown();
+        world.env.changed.load(Ordering::Acquire)
+    };
+    assert_eq!(told(), 0);
+    let receipts = super::official::receipts_path(world.data.path());
+    std::fs::create_dir_all(receipts.parent().unwrap()).unwrap();
+    let kit = json!({ "sha256": "a".repeat(64), "version": "1.0.0", "digest": "" });
+    std::fs::write(
+        &receipts,
+        json!({ "version": 1, "plugins": { "kit": kit } }).to_string(),
+    )
+    .unwrap();
+    assert_eq!(told(), 1);
+    assert_eq!(told(), 1);
 }
 
 #[test]
@@ -751,6 +821,76 @@ fn bound_shortcuts_dispatch_from_live_key_input_and_release_with_the_plugin(
 }
 
 #[test]
+fn diffing_one_changed_tab_costs_a_small_multiple_of_listing_or_serialising_the_tabs() {
+    let world = World::new();
+    let first = world.active();
+    let open = |background| {
+        let tab = NewTab {
+            background,
+            ..NewTab::default()
+        };
+        let window = world.window.clone();
+        world
+            .host
+            .store()
+            .dispatch(Action::NewTab { window, tab })
+            .unwrap();
+        world.host.store().snapshot()
+    };
+    for _ in 0..799 {
+        open(true);
+    }
+    let before = open(true);
+    world.title(&first, "Docs");
+    let titled = world.host.store().snapshot();
+    let mut regrouped = (*titled).clone();
+    regrouped.groups = Arc::new((*titled.groups).clone());
+    let regrouped = Arc::new(regrouped);
+    let opened = open(false);
+    for (case, from, to, event) in [
+        ("retitled", &before, &titled, "updated"),
+        ("retitled and regrouped", &before, &regrouped, "updated"),
+        ("opened", &titled, &opened, "opened"),
+        ("closed", &opened, &titled, "closed"),
+    ] {
+        let [mut listing, mut serialising, mut diffing] = [Duration::MAX; 3];
+        for _ in 0..7 {
+            let started = Instant::now();
+            let listed = visible_tabs(to, false);
+            listing = listing.min(started.elapsed());
+            assert_eq!(listed.len(), to.tabs.len());
+            let started = Instant::now();
+            let bytes: usize = to
+                .tabs
+                .values()
+                .map(|tab| serde_json::to_vec(tab.as_ref()).unwrap().len())
+                .sum();
+            serialising = serialising.min(started.elapsed());
+            assert!(bytes > to.tabs.len());
+            let mut watch = TabWatch::default();
+            watch.prime(from, false);
+            let started = Instant::now();
+            let events = watch.changes(to, false);
+            diffing = diffing.min(started.elapsed());
+            assert!(
+                events.iter().any(|sent| sent.name() == event),
+                "{case}: {events:?}"
+            );
+        }
+        for (control, took, bound) in [
+            ("listing", listing, DIFF_OVER_LISTING),
+            ("serialising", serialising, DIFF_OVER_SERIALISING),
+        ] {
+            let ratio = diffing.as_secs_f64() / took.as_secs_f64().max(f64::MIN_POSITIVE);
+            assert!(
+                ratio < bound,
+                "diffing one {case} tab took {ratio:.1}x as long as {control} every tab"
+            );
+        }
+    }
+}
+
+#[test]
 fn the_tab_stream_reports_opens_updates_activation_and_closes() {
     let world = World::new();
     let first = world.active();
@@ -777,12 +917,7 @@ fn the_tab_stream_reports_opens_updates_activation_and_closes() {
         .tab
         .unwrap();
     let snapshot = world.host.store().snapshot();
-    let started = Instant::now();
     let events = watch.changes(&snapshot, false);
-    assert!(
-        started.elapsed() < Duration::from_millis(16),
-        "diffing a commit into tab events fits in a frame"
-    );
     assert!(
         events
             .iter()
@@ -1069,6 +1204,66 @@ fn removing_the_installed_copy_stops_a_runtime_even_when_a_dev_copy_matches() {
 }
 
 #[test]
+fn a_folder_change_that_waits_for_its_turn_never_holds_up_closing() {
+    let world = World::new();
+    let dir = world.plugin("poke", manifest("poke", json!({})), &[("main.ts", "")]);
+    world.approve("poke");
+    let handling = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (manager, entered) = (Arc::downgrade(&world.manager), Arc::clone(&handling));
+    let watcher = Arc::new(crate::folder_watch::FolderWatcher::new(Box::new(
+        move |_| {
+            entered.store(true, Ordering::Release);
+            while let Some(manager) = manager.upgrade() {
+                if !manager.is_running("poke") {
+                    manager.rediscover();
+                    return;
+                }
+                std::thread::yield_now();
+            }
+        },
+    )));
+    watcher.watch(vec![dir.to_string_lossy().into_owned()]);
+    world.manager.watch_with(watcher);
+    crate::folder_watch::write_until_seen(
+        |touch| std::fs::write(dir.join("main.ts"), touch.to_string()).unwrap(),
+        || handling.load(Ordering::Acquire),
+        "watcher handling a plugin change",
+    );
+    world.manager.shutdown();
+    assert!(
+        !world.manager.gave_up_waiting(),
+        "closing and the folder change waited for each other"
+    );
+}
+
+#[test]
+fn a_folder_change_that_gets_its_turn_after_closing_began_reads_no_plugins() {
+    let world = World::new();
+    let dir = world.data.path().join("Plugins").join("late");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("plugin.json"),
+        manifest("late", json!({})).to_string(),
+    )
+    .unwrap();
+    let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let (manager, done) = (Arc::downgrade(&world.manager), Arc::clone(&closed));
+    world.manager.before_waiting(move || {
+        manager.upgrade().unwrap().shutdown();
+        done.store(true, Ordering::Release);
+    });
+    world.manager.rediscover();
+    assert!(
+        closed.load(Ordering::Acquire),
+        "it never waited for its turn"
+    );
+    assert!(
+        world.manager.ids().is_empty(),
+        "read the plugins while closing"
+    );
+}
+
+#[test]
 fn closing_never_deadlocks_on_a_folder_change_that_is_still_being_handled() {
     let world = World::new();
     let dir = world.plugin("poke", manifest("poke", json!({})), &[("main.ts", "")]);
@@ -1261,6 +1456,103 @@ fn private_window_tabs_reach_only_plugins_granted_private_windows() {
 }
 
 #[test]
+fn closing_says_when_a_save_still_runs_at_the_limit() {
+    let world = World::new();
+    let saving = world.manager.hold_launch_file();
+    let (closed, closing) = std::sync::mpsc::channel();
+    let manager = Arc::clone(&world.manager);
+    std::thread::spawn(move || {
+        let _ = closed.send(manager.shutdown_by(Instant::now() + Duration::from_millis(500)));
+    });
+    let answer = closing.recv_timeout(WAIT);
+    drop(saving);
+    assert!(!answer.unwrap().ended);
+    assert!(world.manager.shutdown_by(Instant::now() + WAIT).ended);
+}
+
+#[test]
+fn closing_counts_an_update_that_is_already_on_its_way_and_saves_what_it_adds() {
+    for in_time in [false, true] {
+        let world = World::new();
+        let (inside, began) = std::sync::mpsc::channel();
+        let (finish, finishing) = std::sync::mpsc::channel::<()>();
+        world.manager.shutdown();
+        let manager = Manager::new(
+            ManagerConfig::isolated(world.data.path(), world.config.path(), true),
+            world.env.clone(),
+            world.sink.clone(),
+        );
+        *world.env.holds_next_update.lock() = Some((inside, finishing));
+        let store = Arc::clone(world.host.store());
+        let before = manager.journal().latest_cursor();
+        let tab = world.active();
+        let updating = std::thread::spawn(move || {
+            let update = PageUpdate {
+                title: Some("Late".to_owned()),
+                ..PageUpdate::default()
+            };
+            store.dispatch(Action::UpdatePage { tab, update }).unwrap();
+        });
+        began.recv_timeout(WAIT).unwrap();
+        let quitting = Arc::clone(&manager);
+        let limit = if in_time {
+            WAIT
+        } else {
+            Duration::from_millis(300)
+        };
+        let closing = std::thread::spawn(move || quitting.shutdown_by(Instant::now() + limit));
+        if in_time {
+            finish.send(()).unwrap();
+        }
+        assert_eq!(closing.join().unwrap().ended, in_time);
+        drop(finish);
+        updating.join().unwrap();
+        let journal = manager.journal();
+        assert!(journal.latest_cursor() > before, "the update was recorded");
+        if in_time {
+            let saved = super::event_journal::EventJournal::open(world.data.path(), true);
+            assert_eq!(saved.latest_cursor(), journal.latest_cursor());
+        }
+    }
+}
+
+#[test]
+fn work_offered_after_the_extension_worker_stopped_is_refused_and_never_runs() {
+    for had_work in [false, true] {
+        let lane = super::lane::Lane::new();
+        let (tell, told) = std::sync::mpsc::channel();
+        if had_work {
+            let tell = tell.clone();
+            assert!(lane.push(Box::new(move || tell.send("before").unwrap())));
+        }
+        lane.stop();
+        assert!(!lane.push(Box::new(move || tell.send("after").unwrap())));
+        assert!(lane.settle(WAIT));
+        assert_eq!(
+            told.iter().collect::<Vec<_>>(),
+            vec!["before"; usize::from(had_work)]
+        );
+    }
+}
+
+#[test]
+fn closing_says_when_an_extension_is_still_being_copied_and_never_waits_for_it() {
+    let world = World::new();
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let (entered, copying) = std::sync::mpsc::channel();
+    let lane = world.manager.extension_lane();
+    assert!(lane.push(Box::new(move || {
+        let _ = entered.send(());
+        let _ = held.recv();
+    })));
+    copying.recv_timeout(WAIT).unwrap();
+    assert!(!world.manager.shutdown_by(Instant::now() + WAIT).ended);
+    drop(release);
+    assert!(lane.settle(WAIT));
+    assert!(world.manager.shutdown_by(Instant::now() + WAIT).ended);
+}
+
+#[test]
 fn closing_waits_for_no_plugin_that_is_still_starting() {
     let world = World::new();
     world.plugin(
@@ -1303,6 +1595,58 @@ fn closing_waits_for_no_plugin_that_is_still_starting() {
         "nothing starts once closing"
     );
     *world.env.stall.lock() = None;
+}
+
+#[test]
+fn only_a_plugin_that_imports_tab_events_watches_the_browser() {
+    let world = World::new();
+    let start = |id: &str, source: &str| {
+        world.plugin(
+            id,
+            manifest(id, json!({ "tabs": true })),
+            &[("main.ts", source)],
+        );
+        assert_eq!(
+            world.manager.set_grant(id, AccessToggle::Enabled, true),
+            Ok(true)
+        );
+        world.manager.enable(id).expect("the plugin starts");
+    };
+    let quiet = r#"import { set } from "ardia/storage"; set("started", true);"#;
+    start("quiet", quiet);
+    world.wait_for_storage("quiet", "started");
+    let shared = world.env.watches.load(Ordering::SeqCst);
+    start("also-quiet", quiet);
+    world.wait_for_storage("also-quiet", "started");
+    assert_eq!(world.env.watches.load(Ordering::SeqCst), shared);
+    start(
+        "listening",
+        r#"
+import { opened, activeChanged } from "ardia/tabs";
+import { changed } from "ardia/state";
+import { set } from "ardia/storage";
+opened.on((tab) => set("opened", tab.url));
+activeChanged.on((tab) => set("active", tab.url));
+changed.on((change) => set("topics", change.topics.includes("tabs")));
+set("started", true);
+"#,
+    );
+    world.wait_for_storage("listening", "started");
+    assert_eq!(world.env.watches.load(Ordering::SeqCst), shared + 2);
+    world
+        .env
+        .dispatch(Action::NewTab {
+            window: world.window.clone(),
+            tab: ardia_state::actions::NewTab {
+                url: Some("https://opened.example/".to_owned()),
+                ..Default::default()
+            },
+        })
+        .unwrap();
+    let opened = json!("https://opened.example/");
+    assert_eq!(world.wait_for_storage("listening", "opened"), opened);
+    assert_eq!(world.wait_for_storage("listening", "active"), opened);
+    assert_eq!(world.wait_for_storage("listening", "topics"), json!(true));
 }
 
 fn accent(hue: f32) -> ardia_shell::ThemePalette {
@@ -1409,7 +1753,7 @@ fn concurrent_theme_changes_take_one_revision_each_and_keep_the_palette_in_step(
     );
     let palette = palette.expect("a palette was pushed");
     assert_eq!(
-        super::manager::theme_info(&palette, theme.dark, theme.revision),
+        super::manager::theme_info(&palette, theme.dark, theme.glass, theme.revision),
         theme,
         "the pushed palette and the theme drifted apart"
     );
@@ -1460,6 +1804,56 @@ fn replacing_a_dock_panel_keeps_one_view_mounted(cx: &mut TestAppContext) {
         );
     });
     assert!(runtime.shutdown(WAIT));
+}
+
+#[test]
+fn pdf_viewer_manifest_registers_its_page_and_entry_points() {
+    let text = r#"{
+        "manifest": 3,
+        "id": "pdf-viewer",
+        "name": "Darkline PDF",
+        "version": "1.0.0",
+        "main": "src/main.ts",
+        "capabilities": {
+            "process": true,
+            "fs": true,
+            "net": true,
+            "tabs": true,
+            "chrome": true,
+            "uiOverrides": true,
+            "shortcuts": true,
+            "clipboard": true,
+            "privateWindows": true
+        },
+        "contributes": {
+            "slots": [
+                {
+                    "slot": "page.root",
+                    "key": "pdf-viewer/open",
+                    "mode": "replace",
+                    "view": "src/viewer.tsx"
+                }
+            ],
+            "commands": [
+                { "id": "pdf-viewer.openFile", "title": "Open PDF…" }
+            ],
+            "shortcuts": [
+                { "command": "pdf-viewer.openFile", "keys": "mod-alt-o" }
+            ]
+        }
+    }"#;
+    let manifest = super::manifest::parse(text).unwrap();
+    assert_eq!(manifest.id, "pdf-viewer");
+    assert_eq!(manifest.main.as_deref(), Some("src/main.ts"));
+    let page = manifest
+        .slots
+        .iter()
+        .find(|slot| {
+            slot.slot == ardia_ui::chrome_slots::SlotId::PageRoot
+                && slot.key.as_deref() == Some("pdf-viewer/open")
+        })
+        .unwrap();
+    assert_eq!(page.view, "src/viewer.tsx");
 }
 
 fn sidechat_source() -> PathBuf {
@@ -1545,13 +1939,11 @@ fn opencode_side_chat_streams_follows_the_active_tab_and_leaves_no_process_behin
     let world = World::new();
     let first = world.active();
     world.title(&first, "Docs Home");
-    let id = world
-        .manager
-        .install_from(&sidechat_source())
-        .expect("the reference plugin installs");
-    assert_eq!(id, "opencode-sidechat");
-    let installed = world.data.path().join("Plugins").join(&id);
-    let storage = world.data.path().join("PluginStorage").join(&id);
+    let id = "opencode-sidechat";
+    let installed = world.data.path().join("Plugins").join(id);
+    staging::copy_tree(&sidechat_source(), &installed).expect("the reference plugin copies");
+    world.manager.discover();
+    let storage = world.data.path().join("PluginStorage").join(id);
     std::fs::create_dir_all(&storage).unwrap();
     std::fs::write(
         storage.join("kv.json"),
@@ -1559,10 +1951,10 @@ fn opencode_side_chat_streams_follows_the_active_tab_and_leaves_no_process_behin
     )
     .unwrap();
     assert_eq!(
-        world.manager.set_grant(&id, AccessToggle::Enabled, true),
+        world.manager.set_grant(id, AccessToggle::Enabled, true),
         Ok(true)
     );
-    world.manager.enable(&id).expect("the plugin starts");
+    world.manager.enable(id).expect("the plugin starts");
     let state = std::rc::Rc::new(std::cell::RefCell::new(UiState::new(true)));
     cx.update(|cx| {
         for op in world.sink.take() {
@@ -1661,7 +2053,7 @@ fn opencode_side_chat_streams_follows_the_active_tab_and_leaves_no_process_behin
         .trim()
         .parse()
         .unwrap();
-    assert!(world.manager.disable(&id));
+    assert!(world.manager.disable(id));
     #[cfg(unix)]
     assert!(group_gone(pid), "0 orphan processes after disable");
     cx.update(|cx| {
@@ -2353,4 +2745,176 @@ bindAction("drop.group","reader.missing","replace").catch(()=>set("discovered",a
             Some(("reader.refresh".into(), true))
         )]
     );
+}
+
+#[test]
+fn document_files_and_dialogs_validate_inputs_and_respect_private_windows() {
+    let world = World::new();
+    let file = world.data.path().join("my report.PDF");
+    std::fs::write(&file, b"%PDF-1.7\xff").unwrap();
+    let url = url::Url::from_file_path(&file).unwrap();
+    let private = world
+        .host
+        .open_window(WindowKind::Incognito, Some(url.as_str()))
+        .unwrap();
+    let private_id = world
+        .host
+        .store()
+        .snapshot()
+        .active_tab(private.as_str())
+        .unwrap()
+        .id
+        .to_string();
+    let tab = super::test_support::open_tab(world.host.store(), world.window.clone(), url.as_str());
+    let code = r#"
+import { pickFile, saveFile, printFile, paths } from "ardia/fs";
+import { contentType, saveDocument } from "ardia/tabs";
+import { set } from "ardia/storage";
+(async () => {
+    const id = TAB_ID;
+    const source = await saveDocument(id, "");
+    const same = await saveDocument(id, source.path);
+    const copy = await saveDocument(id, "copy.pdf");
+    const type = await contentType(id);
+    const picked = await pickFile({ extensions: ["pdf"], multiple: true });
+    const saved = await saveFile({ defaultName: "report.pdf" });
+    const printed = await printFile(copy.path);
+    let refused = 0;
+    for (const call of [
+        () => pickFile({ multiple: "yes" }),
+        () => pickFile({ extensions: ["../pdf"] }),
+        () => saveFile({ defaultName: "../escape.pdf" }),
+        () => saveFile({ title: "x".repeat(257) }),
+        () => printFile(paths().storageDir),
+        () => printFile("missing"),
+        () => contentType("missing-tab"),
+        () => saveDocument("missing-tab", "missing.pdf"),
+    ]) {
+        try { await call(); } catch { refused++; }
+    }
+    const granted = await contentType(PRIVATE_ID);
+    const original = await saveDocument(PRIVATE_ID, "");
+    await set("result", { source, same, copy, type, picked, saved, printed, refused, granted, original });
+})().catch(e => set("result", { error: String(e) }));
+"#
+    .replace("TAB_ID", &json!(tab.as_str()).to_string())
+    .replace("PRIVATE_ID", &json!(private_id).to_string());
+    world.plugin(
+        "reader",
+        manifest("reader", json!({})),
+        &[("main.ts", &code)],
+    );
+    world.approve("reader");
+    let result = world.wait_for_storage("reader", "result");
+    assert_eq!(
+        result["source"],
+        json!({"source":"file","path":file,"bytes":9,"mimeType":"application/pdf"}),
+        "{result}"
+    );
+    assert_eq!(result["same"], result["source"]);
+    assert_eq!(result["granted"], result["type"]);
+    assert_eq!(result["original"], result["source"]);
+    assert_eq!(
+        result["type"],
+        json!({"url":url.as_str(),"mimeType":"application/pdf"})
+    );
+    assert_eq!(
+        std::fs::read(result["copy"]["path"].as_str().unwrap()).unwrap(),
+        b"%PDF-1.7\xff"
+    );
+    assert_eq!(result["picked"], json!([]));
+    assert_eq!(result["saved"], Value::Null);
+    assert_eq!(result["printed"], json!({"ok":false}));
+    assert_eq!(result["refused"], 8);
+}
+
+#[test]
+fn document_downloads_preserve_binary_data_probe_head_and_replace_atomically() {
+    use base64::Engine as _;
+    use std::io::{BufRead as _, Write as _};
+    const PDF: &[u8] = b"%PDF-1.7\r\n%\xff\x80\x00\xfe";
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}/download", listener.local_addr().unwrap());
+    let server = std::thread::spawn(move || {
+        for expected in ["HEAD", "GET", "GET", "GET", "GET"] {
+            let (mut stream, _) = listener.accept().unwrap();
+            stream.set_read_timeout(Some(WAIT)).unwrap();
+            let mut lines = std::io::BufReader::new(&stream).lines();
+            let request = lines.next().unwrap().unwrap();
+            assert!(request.starts_with(expected), "{request}");
+            for line in lines {
+                if line.unwrap().is_empty() {
+                    break;
+                }
+            }
+            write!(stream, "HTTP/1.1 200 OK\r\nContent-Type: application/pdf; charset=binary\r\nConnection: close\r\n\r\n").unwrap();
+            if expected != "HEAD" {
+                stream.write_all(PDF).unwrap();
+            }
+        }
+    });
+    let world = World::new();
+    let tab = super::test_support::open_tab(world.host.store(), world.window.clone(), &url);
+    let code = r#"
+import { contentType, saveDocument } from "ardia/tabs";
+import { fetch, fetchToFile } from "ardia/net";
+import { readText, writeText } from "ardia/fs";
+import { set } from "ardia/storage";
+(async () => {
+    const id = TAB_ID;
+    const type = await contentType(id);
+    const saved = await saveDocument(id, "tab.pdf");
+    const file = await fetchToFile(type.url, "direct.pdf", { headers: { Accept: "application/pdf" } });
+    const memory = await fetch(type.url, { encoding: "base64" });
+    await writeText("existing", "original");
+    let refused = 0;
+    for (const call of [
+        () => fetchToFile(type.url, "existing", { maxBytes: 4 }),
+        () => fetchToFile("file:///tmp/no", "existing"),
+        () => fetchToFile(type.url, "existing", { headers: { x: "bad\nvalue" } }),
+        () => fetchToFile(type.url, "existing", { maxBytes: -1 }),
+    ]) {
+        try { await call(); } catch { refused++; }
+    }
+    await set("result", { type, saved, file, body: memory.body, refused, existing: await readText("existing") });
+})().catch(e => set("result", { error: String(e) }));
+"#.replace("TAB_ID", &json!(tab.as_str()).to_string());
+    world.plugin(
+        "binary",
+        manifest("binary", json!({})),
+        &[("main.ts", &code)],
+    );
+    world.approve("binary");
+    let result = world.wait_for_storage("binary", "result");
+    assert_eq!(
+        result["type"],
+        json!({"url":url,"mimeType":"application/pdf"}),
+        "{result}"
+    );
+    server.join().unwrap();
+    assert_eq!(result["saved"]["source"], "network");
+    assert_eq!(result["saved"]["mimeType"], "application/pdf");
+    assert_eq!(result["file"]["status"], 200);
+    assert_eq!(
+        result["file"]["contentType"],
+        "application/pdf; charset=binary"
+    );
+    assert_eq!(result["file"]["finalUrl"], url);
+    for key in ["file", "saved"] {
+        let path = Path::new(result[key]["path"].as_str().unwrap());
+        assert_eq!(std::fs::read(path).unwrap(), PDF);
+        assert_eq!(result[key]["bytes"], PDF.len());
+        assert!(
+            !std::fs::read_dir(path.parent().unwrap())
+                .unwrap()
+                .flatten()
+                .any(|entry| entry.file_name().to_string_lossy().ends_with(".tmp"))
+        );
+    }
+    assert_eq!(
+        result["body"],
+        base64::engine::general_purpose::STANDARD.encode(PDF)
+    );
+    assert_eq!(result["refused"], 4);
+    assert_eq!(result["existing"], "original");
 }

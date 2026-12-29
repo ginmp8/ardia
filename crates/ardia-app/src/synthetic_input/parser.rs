@@ -56,7 +56,7 @@ fn clicks(action: &Value) -> Result<usize, String> {
     }
 }
 
-pub(super) fn keystroke(text: &str) -> Result<Keystroke, String> {
+pub(crate) fn keystroke(text: &str) -> Result<Keystroke, String> {
     if text.is_empty() || text.len() > 64 {
         return Err("key must be 1-64 characters".to_owned());
     }
@@ -193,6 +193,7 @@ fn parse_action(action: &Value, steps: &mut Vec<Step>) -> Result<(), String> {
                 y: number(action, "y")?,
                 dx: optional_number(action, "dx")?,
                 dy: optional_number(action, "dy")?,
+                modifiers: mods,
                 phase: scroll_phase(action, "phase")?,
                 momentum: scroll_phase(action, "momentum")?,
             }))
@@ -271,7 +272,7 @@ fn parse_action(action: &Value, steps: &mut Vec<Step>) -> Result<(), String> {
             }));
         }
         "unmark_text" => steps.push(Step::NativeText(NativeText::Unmark)),
-        "cursorUpdate" if platform::SUPPORTS_CURSOR_UPDATE => steps.push(Step::CursorUpdate),
+        "cursorUpdate" if platform::DELIVERS_NATIVE_INPUT => steps.push(Step::CursorUpdate),
         "focus_view" => steps.push(Step::FocusGpuiView),
         "key" | "keydown" | "keyup" => {
             let text = action

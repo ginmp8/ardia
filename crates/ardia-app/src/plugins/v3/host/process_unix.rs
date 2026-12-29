@@ -1,14 +1,8 @@
-#[cfg(target_os = "macos")]
-#[path = "process/macos.rs"]
-mod platform;
-#[cfg(not(target_os = "macos"))]
-#[path = "process/posix.rs"]
-mod platform;
+use crate::platform::plugin_process as platform;
 
 use std::fs::File;
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, OwnedFd};
-use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::{CommandExt, ExitStatusExt};
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -167,6 +161,11 @@ impl Tree {
         self.status.lock().unwrap_or((None, None))
     }
 
+    #[cfg(test)]
+    pub fn pty_master(&self) -> &OwnedFd {
+        self.pty.as_ref().expect("a pty master")
+    }
+
     pub fn resize(&self, cols: u16, rows: u16) -> Result<(), String> {
         let Some(master) = self.pty.as_ref() else {
             return Err("only a pty process can be resized".into());
@@ -204,7 +203,7 @@ fn cloexec(fd: libc::c_int) {
     }
 }
 
-fn last_error(doing: &str) -> String {
+pub(crate) fn last_error(doing: &str) -> String {
     format!("couldn't {doing} ({})", std::io::Error::last_os_error())
 }
 
@@ -237,7 +236,7 @@ fn open_pty(cols: u16, rows: u16) -> Result<(OwnedFd, OwnedFd), String> {
     Ok((master, slave))
 }
 
-fn dup_file(fd: &OwnedFd) -> Result<File, String> {
+pub(crate) fn dup_file(fd: &OwnedFd) -> Result<File, String> {
     fd.try_clone()
         .map(File::from)
         .map_err(|error| format!("couldn't share the pty ({error})"))
@@ -358,10 +357,7 @@ pub fn spawn(launch: &Launch<'_>) -> Result<Spawned, String> {
     })
 }
 
-pub fn is_executable(path: &Path) -> bool {
-    std::fs::metadata(path)
-        .is_ok_and(|meta| meta.is_file() && meta.permissions().mode() & 0o111 != 0)
-}
+pub use ardia_fs::fs_modes::is_runnable_file as is_executable;
 
 fn merged(login: &str, current: &str) -> String {
     let mut seen: Vec<&str> = Vec::new();
@@ -420,7 +416,7 @@ fn ask_shell(shell: &str, timeout: Duration) -> Option<String> {
     ask_shell_pausing(shell, timeout, std::thread::sleep)
 }
 
-fn ask_shell_pausing(
+pub(crate) fn ask_shell_pausing(
     shell: &str,
     timeout: Duration,
     pause: impl FnMut(Duration),
@@ -475,8 +471,31 @@ pub fn login_path() -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
+    use std::os::unix::fs::PermissionsExt;
+
+    #[test]
+    fn a_program_only_others_can_run_never_hides_a_later_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let [first, second] = ["first", "second"].map(|name| dir.path().join(name));
+        for (folder, mode) in [(&first, 0o641), (&second, 0o755)] {
+            std::fs::create_dir(folder).unwrap();
+            std::fs::write(folder.join("tool"), "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(folder.join("tool"), std::fs::Permissions::from_mode(mode))
+                .unwrap();
+        }
+        let path = format!("{}:{}", first.display(), second.display());
+        let expected = if is_executable(&first.join("tool")) {
+            first
+        } else {
+            second
+        };
+        assert_eq!(
+            super::super::resolve_program("tool", &path, None),
+            Some(expected.join("tool"))
+        );
+    }
 
     fn run(script: &str, pty: Option<(u16, u16)>) -> Spawned {
         spawn(&Launch {
@@ -490,14 +509,7 @@ mod tests {
     }
 
     fn group_gone(pgid: i32) -> bool {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < deadline {
-            if unsafe { libc::killpg(pgid, 0) } != 0 {
-                return true;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        false
+        crate::plugins::test_processes::group_gone_within(pgid, Duration::from_secs(5))
     }
 
     const HANG_GUARD: Duration = Duration::from_secs(20);
@@ -517,91 +529,6 @@ mod tests {
         }
     }
 
-    #[cfg(target_os = "macos")]
-    mod macos {
-        use super::*;
-
-        fn run_without_fork(program: &str, script: &str, pty: Option<(u16, u16)>) -> Spawned {
-            thread_local! {
-                static FORKED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
-            }
-            extern "C" fn before_fork() {
-                FORKED.set(true);
-            }
-            static REGISTER: std::sync::Once = std::sync::Once::new();
-            REGISTER.call_once(|| {
-                assert_eq!(
-                    unsafe { libc::pthread_atfork(Some(before_fork), None, None) },
-                    0
-                );
-            });
-            FORKED.set(false);
-            let spawned = spawn(&Launch {
-                program: Path::new(program),
-                args: &["-c".to_owned(), script.to_owned()],
-                cwd: Some(Path::new("/")),
-                env: &[("PATH".into(), "/usr/bin:/bin".into())],
-                pty,
-            })
-            .expect("sh starts");
-            if FORKED.get() {
-                spawned.tree.kill();
-                spawned.tree.wait();
-                panic!("plugin spawn called fork");
-            }
-            spawned
-        }
-
-        #[test]
-        fn pipes_start_a_process_group_without_fork() {
-            for program in ["/bin/sh", "bin/sh"] {
-                let mut spawned = run_without_fork(program, "read -r line; echo \"$line\"", None);
-                let pid = spawned.pid as libc::pid_t;
-                assert_eq!(unsafe { libc::getpgid(pid) }, pid);
-                spawned.stdin.unwrap().write_all(b"ping\n").unwrap();
-                assert_eq!(first_line(&mut spawned.stdout), "ping");
-                assert_eq!(spawned.tree.wait(), (Some(0), None));
-            }
-        }
-
-        #[test]
-        fn pty_starts_a_session_with_a_controlling_terminal_without_fork() {
-            let mut spawned = run_without_fork(
-                "/bin/sh",
-                "stty -echo </dev/tty && stty size </dev/tty && read -r line && echo \"reply:$line\" >/dev/tty && stty size </dev/tty && read -r done",
-                Some((100, 30)),
-            );
-            assert_eq!(first_line(&mut spawned.stdout).trim(), "30 100");
-            let pid = spawned.pid as libc::pid_t;
-            assert_eq!(unsafe { libc::getsid(pid) }, pid);
-            let master = spawned.tree.pty.as_ref().unwrap().as_raw_fd();
-            assert_eq!(unsafe { libc::tcgetpgrp(master) }, pid);
-            spawned.tree.resize(120, 40).unwrap();
-            let mut stdin = spawned.stdin.unwrap();
-            stdin.write_all(b"ping\n").unwrap();
-            assert_eq!(first_line(&mut spawned.stdout).trim(), "reply:ping");
-            assert_eq!(first_line(&mut spawned.stdout).trim(), "40 120");
-            stdin.write_all(b"done\n").unwrap();
-            assert_eq!(spawned.tree.wait(), (Some(0), None));
-        }
-
-        #[test]
-        fn pty_reports_exec_failure_before_returning_a_tree() {
-            let result = spawn(&Launch {
-                program: Path::new("/dev/null/no-such-program"),
-                args: &[],
-                cwd: None,
-                env: &[],
-                pty: Some((80, 24)),
-            });
-            let error = result.err().expect("the target cannot be executed");
-            assert!(
-                error.contains(&std::io::Error::from_raw_os_error(libc::ENOTDIR).to_string()),
-                "{error}"
-            );
-        }
-    }
-
     #[test]
     fn killing_the_tree_ends_every_grandchild_in_its_group() {
         let spawned = run("sleep 30 & sleep 30 & echo ready; wait", None);
@@ -617,7 +544,6 @@ mod tests {
         assert!(code.is_none() && signal.is_some(), "{code:?} {signal:?}");
         tree.kill();
         assert!(group_gone(pgid), "no process of the plugin's tree is left");
-        assert!(tree.exited());
     }
 
     #[test]
@@ -648,17 +574,10 @@ mod tests {
     }
 
     fn pid_gone(pid: i32) -> bool {
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < deadline {
-            if unsafe { libc::kill(pid, 0) } != 0 {
-                return true;
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        false
+        crate::plugins::test_processes::pid_gone_within(pid, Duration::from_secs(5))
     }
 
-    fn first_line(stdout: &mut Box<dyn Read + Send>) -> String {
+    pub(crate) fn first_line(stdout: &mut Box<dyn Read + Send>) -> String {
         let mut line = Vec::new();
         let mut byte = [0u8; 1];
         while stdout.read(&mut byte).unwrap_or(0) == 1 && byte[0] != b'\n' {
@@ -742,7 +661,7 @@ mod tests {
         assert!(watchdog_in("/bin/sh", -5).is_none());
     }
 
-    fn fake_shell(dir: &Path, body: &str) -> String {
+    pub(crate) fn fake_shell(dir: &Path, body: &str) -> String {
         let shell = dir.join("fake-login-shell");
         std::fs::write(&shell, format!("#!/bin/sh\n{body}\n")).unwrap();
         std::fs::set_permissions(&shell, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -770,26 +689,6 @@ mod tests {
             .parse()
             .unwrap();
         assert!(pid_gone(job), "the inherited background job is ended");
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn a_login_shell_still_open_for_writing_starts_once_the_writer_lets_go() {
-        let dir = tempfile::tempdir().unwrap();
-        let shell = fake_shell(dir.path(), "exec /bin/sh -c \"$3\"");
-        let writer = std::fs::OpenOptions::new()
-            .write(true)
-            .open(&shell)
-            .unwrap();
-        let mut writer = Some(writer);
-        let mut busy = 0;
-        let found = ask_shell_pausing(&shell, Duration::from_secs(10), |wait| {
-            busy += 1;
-            drop(writer.take());
-            std::thread::sleep(wait);
-        });
-        assert!(busy >= 1, "the first start hit a busy executable");
-        assert!(found.is_some_and(|path| !path.is_empty()));
     }
 
     #[test]

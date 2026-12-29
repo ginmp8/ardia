@@ -2,7 +2,7 @@ import ArdiaDesign
 import SwiftUI
 
 nonisolated enum SearchFieldCopy {
-  static let placeholder = "Search…"
+  static let placeholder = "Search or enter website"
   static let label = "Search or Enter Address"
 }
 
@@ -32,6 +32,7 @@ struct SearchTextField: UIViewRepresentable {
   let wantsFocus: Bool
   let selectsAllOnFocus: Bool
   let selectAllToken: Int
+  let landingToken: Int
   let fontSize: CGFloat
   let incognito: Bool
   let accent: Color
@@ -60,7 +61,9 @@ struct SearchTextField: UIViewRepresentable {
     field.setContentHuggingPriority(.defaultLow, for: .horizontal)
     field.setContentCompressionResistancePriority(.defaultLow, for: .horizontal)
     field.addTarget(context.coordinator, action: #selector(Coordinator.editingChanged(_:)), for: .editingChanged)
+    context.coordinator.settingText = true
     field.text = text
+    context.coordinator.settingText = false
     context.coordinator.typed = text
     return field
   }
@@ -81,7 +84,7 @@ struct SearchTextField: UIViewRepresentable {
       field.font = font
       field.attributedPlaceholder = NSAttributedString(
         string: placeholder,
-        attributes: [.foregroundColor: UIColor(SemanticColor.supporting.color), .font: font]
+        attributes: [.foregroundColor: UIColor.tertiaryLabel, .font: font]
       )
     }
     field.keyboardAppearance = incognito ? .dark : .default
@@ -92,11 +95,20 @@ struct SearchTextField: UIViewRepresentable {
     guard field.markedTextRange == nil else { return }
     if text != coordinator.typed {
       coordinator.typed = text
+      coordinator.settingText = true
       field.text = text
+      coordinator.settingText = false
     }
     if selectAllToken != coordinator.selectAllToken {
       coordinator.selectAllToken = selectAllToken
-      Task { @MainActor in field.selectAll(nil) }
+      Task { @MainActor in coordinator.selectAll(field) }
+    }
+    if landingToken != coordinator.landingToken {
+      coordinator.landingToken = landingToken
+      Task { @MainActor in
+        guard !coordinator.cursor.moved else { return }
+        coordinator.selectAll(field)
+      }
     }
     field.completion = completion
     if wantsFocus, !field.isFirstResponder {
@@ -113,6 +125,9 @@ struct SearchTextField: UIViewRepresentable {
     var typed = ""
     var selectsAllOnFocus = false
     var selectAllToken = 0
+    var landingToken = 0
+    var settingText = false
+    var cursor = CursorWatch()
     private var selectedAllOnce = false
 
     init(actions: SearchFieldActions) {
@@ -128,7 +143,16 @@ struct SearchTextField: UIViewRepresentable {
       field.setNeedsLayout()
     }
 
+    @MainActor func selectAll(_ field: UITextField) {
+      field.selectAll(nil)
+      cursor.arm(focused: field.isFirstResponder)
+    }
+
     func textFieldDidChangeSelection(_ field: UITextField) {
+      let covers = field.selectedTextRange.map {
+        field.compare($0.start, to: field.beginningOfDocument) == .orderedSame && field.compare($0.end, to: field.endOfDocument) == .orderedSame
+      } ?? true
+      cursor.selectionChanged(coversText: covers, ours: settingText)
       field.setNeedsLayout()
     }
 
@@ -137,9 +161,13 @@ struct SearchTextField: UIViewRepresentable {
     }
 
     func textFieldDidBeginEditing(_ field: UITextField) {
-      guard selectsAllOnFocus, !selectedAllOnce, !(field.text ?? "").isEmpty else { return }
+      cursor.focusBegan()
+      guard selectsAllOnFocus, !selectedAllOnce, !(field.text ?? "").isEmpty else {
+        Task { @MainActor in self.cursor.arm(focused: field.isFirstResponder) }
+        return
+      }
       selectedAllOnce = true
-      Task { @MainActor in field.selectAll(nil) }
+      Task { @MainActor in self.selectAll(field) }
     }
 
     func textFieldShouldReturn(_ field: UITextField) -> Bool {
@@ -173,6 +201,7 @@ final class CompletingTextField: UITextField {
     }
   }
   private let completionLabel = UILabel()
+  private let completionTarget = UIButton()
 
   private var showsCompletion: Bool {
     !completion.isEmpty && isFirstResponder && markedTextRange == nil && caretIsAtEnd
@@ -190,6 +219,9 @@ final class CompletingTextField: UITextField {
     completionLabel.layer.masksToBounds = true
     completionLabel.isUserInteractionEnabled = false
     addSubview(completionLabel)
+    completionTarget.isAccessibilityElement = false
+    completionTarget.addTarget(self, action: #selector(acceptPressed), for: .touchUpInside)
+    addSubview(completionTarget)
   }
 
   required init?(coder: NSCoder) { nil }
@@ -217,6 +249,7 @@ final class CompletingTextField: UITextField {
     super.layoutSubviews()
     guard showsCompletion else {
       completionLabel.isHidden = true
+      completionTarget.isHidden = true
       return
     }
     styleCompletion()
@@ -227,6 +260,10 @@ final class CompletingTextField: UITextField {
     completionLabel.frame = CGRect(x: x, y: lane.midY - size.height / 2, width: min(size.width, max(0, lane.maxX - x)), height: size.height)
     completionLabel.isHidden = false
     bringSubviewToFront(completionLabel)
+    let reach = min(max(completionLabel.frame.width, HitTarget.minimum), max(0, lane.maxX - x))
+    completionTarget.frame = CGRect(x: x, y: 0, width: reach, height: bounds.height)
+    completionTarget.isHidden = caretRect(for: beginningOfDocument).minX > caretRect(for: endOfDocument).minX
+    bringSubviewToFront(completionTarget)
   }
 
   private func styleCompletion() {
@@ -292,6 +329,7 @@ struct SearchTextField: View {
   let wantsFocus: Bool
   let selectsAllOnFocus: Bool
   let selectAllToken: Int
+  let landingToken: Int
   let fontSize: CGFloat
   let incognito: Bool
   let accent: Color

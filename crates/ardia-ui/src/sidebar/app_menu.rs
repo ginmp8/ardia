@@ -1,5 +1,6 @@
 use ardia_state::BrowserState;
 use ardia_state::commands::Command;
+use ardia_state::platform::PlatformCapabilities;
 use ardia_state::shortcuts::Platform;
 use ardia_state::windows::BrowserWindow;
 
@@ -11,7 +12,7 @@ use crate::primitives::controls::IconButton;
 use crate::primitives::icons::Icon;
 
 pub fn shown_on(platform: Platform) -> bool {
-    !platform.is_mac()
+    PlatformCapabilities::for_os(platform).app_menu_button()
 }
 
 pub fn button(
@@ -21,6 +22,7 @@ pub fn button(
     size: f32,
     radius: f32,
     glyph: f32,
+    keyboard_anchor: impl Fn() -> gpui::Point<gpui::Pixels> + 'static,
 ) -> IconButton {
     let emit = emit.clone();
     IconButton::new("app-menu-button", glyph_icon, p)
@@ -28,11 +30,11 @@ pub fn button(
         .glyph(glyph)
         .tooltip("Menu", p)
         .on_click(move |event, window, cx| {
-            emit.send(
-                Msg::Menu(Some((MenuTarget::App, event.position()))),
-                window,
-                cx,
-            )
+            let at = match event {
+                gpui::ClickEvent::Keyboard(_) => keyboard_anchor(),
+                _ => event.position(),
+            };
+            emit.send(Msg::Menu(Some((MenuTarget::App, at))), window, cx)
         })
 }
 
@@ -49,7 +51,7 @@ pub fn app_menu(state: &BrowserState, window: &BrowserWindow) -> Vec<MenuEntry> 
     vec![
         item(state, Command::NewTab, "plus.app"),
         item(state, Command::NewWindow, "macwindow.badge.plus"),
-        item(state, Command::NewIncognitoWindow, "eyeglasses"),
+        item(state, Command::NewIncognitoWindow, "ardia.eyes"),
         MenuEntry::Separator,
         item(state, Command::ShowHistory, "clock"),
         item(state, Command::Downloads, "arrow.down.circle"),

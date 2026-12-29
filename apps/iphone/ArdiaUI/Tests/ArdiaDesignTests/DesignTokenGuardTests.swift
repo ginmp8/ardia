@@ -7,49 +7,10 @@ nonisolated struct DesignTokenGuardTests {
   static let rawTypographyPattern = #"\.system\(\s*size:\s*[0-9]"#
   static let handBuiltControlPattern = #"\.onTapGesture\b|\.buttonStyle\(\s*\.(?:plain|borderless)\s*\)|PlainButtonStyle\(\)|BorderlessButtonStyle\(\)"#
 
-  static let legacyRawTypography: [String: Int] = [
-    "ArdiaBrowsing/Overlays/MiniPlayer.swift": 1,
-    "ArdiaBrowsing/Reader/ReaderView.swift": 1,
-    "ArdiaDeck/Views/DeckBottomBar.swift": 3,
-    "ArdiaDeck/Views/DeckCardHeader.swift": 2,
-    "ArdiaDeck/Views/DeckHeaderRow.swift": 2,
-    "ArdiaLibrary/Views/SpacesSheet.swift": 1,
-    "ArdiaOnboarding/Steps/DefaultBrowserStepIcon.swift": 2,
-    "ArdiaPageMenu/Views/NavCapsule.swift": 1,
-    "ArdiaPageMenu/Views/PageMenuTiles.swift": 1,
-    "ArdiaSearch/Field/IncognitoToggle.swift": 1,
-    "ArdiaSearch/Rows/SearchPinsRow.swift": 1,
-    "ArdiaSearch/Stage/SearchStage.swift": 1,
-    "ArdiaSettings/Pages/AppearancePage.swift": 5,
-    "ArdiaSettings/Pages/SyncPages.swift": 1,
-    "ArdiaSettings/Pages/ThemePage.swift": 1,
-    "ArdiaShell/Root/Placeholders.swift": 3,
-    "ArdiaStart/StartBar.swift": 2,
-    "ArdiaSystem/Debug/DemoFavicon.swift": 1,
-    "ArdiaSystem/ShareViews/ShareSpaceMark.swift": 4,
-    "ArdiaSystem/Widgets/LockScreenViews.swift": 2,
-    "ArdiaSystem/Widgets/MacTabRow.swift": 1,
-    "ArdiaSystem/Widgets/SearchWidgetContent.swift": 3,
-    "ArdiaWeb/Overlays/SummaryStage.swift": 1,
-  ]
+  static let legacyRawTypography: [String: Int] = [:]
 
   static let legacyHandBuiltControls: [String: Int] = [
-    "ArdiaBrowsing/Bar/PageBar.swift": 2,
-    "ArdiaDeck/Views/DeckSurface.swift": 1,
-    "ArdiaLibrary/Views/DownloadsList.swift": 2,
-    "ArdiaPageMenu/Views/NavCapsule.swift": 1,
-    "ArdiaSearch/Field/IncognitoToggle.swift": 1,
-    "ArdiaSearch/Rows/SearchPinsRow.swift": 1,
     "ArdiaSearch/Stage/SearchLeaves.swift": 1,
-    "ArdiaSearch/Stage/SearchStage.swift": 1,
-    "ArdiaSettings/Pages/SyncPages.swift": 1,
-    "ArdiaSettings/Pages/ThemePage.swift": 1,
-    "ArdiaShell/Root/Placeholders.swift": 1,
-    "ArdiaSystem/Action/OpenFallbackView.swift": 1,
-    "ArdiaSystem/Widgets/MacTabsWidgetContent.swift": 2,
-    "ArdiaSystem/Widgets/PinnedSitesWidgetContent.swift": 1,
-    "ArdiaSystem/Widgets/RecentTabsWidgetContent.swift": 1,
-    "ArdiaWeb/Overlays/PageFailureView.swift": 2,
   ]
 
   static func sourceFiles() throws -> [(relativePath: String, text: String)] {
@@ -114,6 +75,25 @@ nonisolated struct DesignTokenGuardTests {
       }
     }
     #expect(offenders.isEmpty, "Unexpected raw color literals in: \(offenders.joined(separator: ", "))")
+  }
+
+  static let ownDialogPattern = #"(?<!\$0)\.(?:alert|confirmationDialog)\((?!message:|let )"#
+
+  @Test func `every dialog drops the Space's colour`() throws {
+    let files = try Self.sourceFiles()
+    let own = try Self.matchCounts(Self.ownDialogPattern, in: files)
+    #expect(own.isEmpty, "Put the dialog in .asks { $0.alert(…) }, or its buttons take the Space's colour and get hard to read: \(own.keys.sorted().joined(separator: ", "))")
+    #expect(files.filter { $0.text.contains(".asks {") }.count >= 12)
+  }
+
+  @Test func `the dialog check finds a dialog outside asks`() throws {
+    let found = try Self.matchCounts(Self.ownDialogPattern, in: [
+      ("Plain.swift", "    content\n      .alert(\"Delete?\", isPresented: $shown) {}"),
+      ("Sheet.swift", "    .confirmationDialog(\"Delete?\", isPresented: $shown) {}"),
+      ("Asks.swift", "    .asks {\n      $0.alert(\"Delete?\", isPresented: $shown) {}\n    }"),
+      ("Kind.swift", "    case .alert(let message): ask(.alert(message: message))"),
+    ])
+    #expect(Set(found.keys) == ["Plain.swift", "Sheet.swift"])
   }
 
   @Test func `no hardcoded token corner radii outside ArdiaDesign`() throws {

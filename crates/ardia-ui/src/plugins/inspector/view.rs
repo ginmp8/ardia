@@ -1,9 +1,10 @@
+use std::sync::Arc;
 use std::time::Duration;
 
 use ardia_shell::ConsoleLevel;
 use gpui::{
-    AnyElement, App, Context, Hsla, InteractiveElement, IntoElement, ParentElement, Render,
-    SharedString, StatefulInteractiveElement, Styled, Task, Window, div, px,
+    AnyElement, App, Context, FocusHandle, Hsla, InteractiveElement, IntoElement, ParentElement,
+    Render, SharedString, Styled, Task, Window, div, px,
 };
 
 use super::model::{
@@ -12,8 +13,10 @@ use super::model::{
 };
 
 use crate::chrome_slots::inspection;
+use crate::host::UiHost;
 use crate::look::Palette;
 use crate::primitives::tokens::space;
+use crate::window::app_shortcuts;
 
 pub const REFRESH: Duration = Duration::from_millis(500);
 pub const CONSOLE_SHOWN: usize = 30;
@@ -24,11 +27,17 @@ pub struct PluginInspectorView {
     snapshot: InspectorSnapshot,
     hovered: Option<u64>,
     inspection: inspection::Inspection,
+    lights: Option<gpui::Point<gpui::Pixels>>,
+    scroll: gpui::ScrollHandle,
+    focus: FocusHandle,
+    pub(super) host: Arc<dyn UiHost>,
     _refresh: Task<()>,
 }
 
 impl PluginInspectorView {
-    pub fn new(cx: &mut Context<Self>) -> Self {
+    pub fn new(host: Arc<dyn UiHost>, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let focus = cx.focus_handle();
+        window.focus(&focus, cx);
         let refresh = cx.spawn(async move |this, cx| {
             loop {
                 cx.background_executor().timer(REFRESH).await;
@@ -48,6 +57,10 @@ impl PluginInspectorView {
             snapshot: InspectorSnapshot::default(),
             hovered: None,
             inspection: inspection::state(),
+            lights: None,
+            scroll: gpui::ScrollHandle::new(),
+            focus,
+            host,
             _refresh: refresh,
         };
         view.snapshot = collect(cx);
@@ -56,6 +69,20 @@ impl PluginInspectorView {
 
     pub fn snapshot(&self) -> &InspectorSnapshot {
         &self.snapshot
+    }
+
+    pub fn lights(&self) -> Option<gpui::Point<gpui::Pixels>> {
+        self.lights
+    }
+
+    fn place_lights(&mut self, window: &mut Window) {
+        let origin = crate::primitives::theme_bridge::traffic_light_origin(
+            ardia_theme::layout::lights::SETTINGS_CENTER,
+        );
+        if self.lights != Some(origin) {
+            window.set_traffic_light_origin(origin);
+            self.lights = Some(origin);
+        }
     }
 
     pub fn refresh(&mut self, cx: &mut Context<Self>) {
@@ -171,7 +198,7 @@ fn process_row(
     let process = row.id;
     let tail = row.tail.iter().rev().take(TAIL_SHOWN).rev().map(|tail| {
         let color = if tail.stream == super::model::Stream::Stderr {
-            p.warning
+            p.panel_text.warning
         } else {
             p.text_secondary
         };
@@ -210,12 +237,7 @@ fn process_row(
         .into_any_element()
 }
 
-fn slot_row(
-    row: &SlotRow,
-    hovered: bool,
-    p: &Palette,
-    cx: &mut Context<PluginInspectorView>,
-) -> AnyElement {
+fn slot_row(row: &SlotRow, p: &Palette, cx: &mut Context<PluginInspectorView>) -> AnyElement {
     let contribution = row.contribution;
     let state = if row.muted {
         "muted"
@@ -226,20 +248,14 @@ fn slot_row(
     };
     let label = format!("{}  {}  {}  {state}", row.place, row.mode, row.priority);
     let hover_id = SharedString::from(format!("inspector-slot:{contribution}"));
-    div()
-        .id(hover_id.clone())
+    let on_hover = cx.listener(move |view, entered: &bool, _, cx| {
+        view.hover(entered.then_some(contribution), cx)
+    });
+    crate::primitives::list::ListRow::new(hover_id.clone(), p)
         .debug_selector(move || hover_id.to_string())
-        .flex()
-        .flex_row()
-        .items_center()
-        .gap(px(space::M))
-        .mx(px(-4.0))
-        .px(px(space::XS))
-        .rounded(px(ardia_theme::tokens::radius::badge()))
-        .when_hovered(hovered, p.divider)
-        .on_hover(cx.listener(move |view, entered: &bool, _, cx| {
-            view.hover(entered.then_some(contribution), cx)
-        }))
+        .padding(space::XS, 0.)
+        .mx(px(-space::XS))
+        .on_hover(move |entered, window, cx| on_hover(&entered, window, cx))
         .child(div().flex_1().min_w_0().child(line(
             label,
             if row.muted { p.text_secondary } else { p.text },
@@ -255,19 +271,8 @@ fn slot_row(
         .into_any_element()
 }
 
-trait HoverFill {
-    fn when_hovered(self, hovered: bool, fill: Hsla) -> Self;
-}
-
-impl HoverFill for gpui::Stateful<gpui::Div> {
-    fn when_hovered(self, hovered: bool, fill: Hsla) -> Self {
-        if hovered { self.bg(fill) } else { self }
-    }
-}
-
 fn plugin_card(
     section: &PluginSection,
-    hovered: Option<u64>,
     p: &Palette,
     cx: &mut Context<PluginInspectorView>,
 ) -> AnyElement {
@@ -334,7 +339,7 @@ fn plugin_card(
         p,
     ));
     for row in &section.slots {
-        body.push(slot_row(row, hovered == Some(row.contribution), p, cx));
+        body.push(slot_row(row, p, cx));
     }
     body.push(heading(
         format!(
@@ -397,7 +402,7 @@ fn plugin_card(
     for row in report.console.iter().rev().take(CONSOLE_SHOWN).rev() {
         let color = match row.level {
             ConsoleLevel::Error => p.destructive,
-            ConsoleLevel::Warn => p.warning,
+            ConsoleLevel::Warn => p.panel_text.warning,
             ConsoleLevel::Debug => p.text_secondary,
             ConsoleLevel::Log => p.text,
         };
@@ -422,7 +427,13 @@ fn plugin_card(
 
 impl Render for PluginInspectorView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = &crate::alert::default_palette(window.appearance());
+        self.place_lights(window);
+        let look = crate::look::Look::new(
+            &ardia_state::BrowserState::default(),
+            "",
+            window.appearance(),
+        );
+        let p = &look.p;
         let banner = self.snapshot.safe_mode.clone();
         let latched = self.snapshot.latched || banner.is_some();
         let header = div()
@@ -432,6 +443,7 @@ impl Render for PluginInspectorView {
             .gap(px(space::M))
             .child(
                 div()
+                    .debug_selector(|| "inspector-title".into())
                     .flex_1()
                     .text_size(px(crate::primitives::tokens::type_size::title()))
                     .text_color(p.text)
@@ -479,24 +491,17 @@ impl Render for PluginInspectorView {
                     |view, cx| view.act(InspectorAction::EnterSafeMode, cx),
                 )
             });
-        let hovered = self.hovered;
         let cards: Vec<AnyElement> = self
             .snapshot
             .plugins
-            .clone()
             .iter()
-            .map(|section| plugin_card(section, hovered, p, cx))
+            .map(|section| plugin_card(section, p, cx))
             .collect();
         let empty = cards.is_empty();
-        div()
-            .id("plugin-inspector")
-            .size_full()
+        let body = div()
             .flex()
             .flex_col()
             .gap(px(space::ML))
-            .p(px(space::XL))
-            .bg(p.panel)
-            .overflow_y_scroll()
             .child(header)
             .children(self.inspection.picking.then(|| {
                 line(
@@ -565,17 +570,31 @@ impl Render for PluginInspectorView {
                     ))
             }))
             .children(banner.map(|banner| {
-                div()
-                    .id("inspector-safe-mode-banner")
-                    .debug_selector(|| "inspector-safe-mode-banner".into())
-                    .p(px(space::ML))
-                    .rounded(px(ardia_theme::tokens::radius::control()))
-                    .bg(p.warning.opacity(0.15))
-                    .text_color(p.text)
-                    .text_size(px(crate::primitives::tokens::type_size::small()))
-                    .child(banner)
+                crate::primitives::controls::Notice::new(
+                    "inspector-safe-mode-banner",
+                    crate::primitives::controls::NoticeTone::Warning,
+                    banner,
+                    p,
+                )
             }))
             .children(empty.then(|| line("No Plugins v3 plugins are installed.", p.text_secondary)))
-            .children(cards)
+            .children(cards);
+        let root = div()
+            .key_context("ArdiaWindow PluginInspector")
+            .track_focus(&self.focus);
+        app_shortcuts::listen(root, cx)
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(p.panel)
+            .child(crate::primitives::sheets::window_scroll_body(
+                "plugin-inspector",
+                space::XL,
+                &self.scroll,
+                p.panel,
+                look.high_contrast,
+                window,
+                body,
+            ))
     }
 }

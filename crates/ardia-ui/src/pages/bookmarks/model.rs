@@ -11,7 +11,6 @@ pub const HEADER_HEIGHT: f32 = 40.0;
 pub const DROP_LINE: f32 = 2.0;
 pub const FOLDER_ICON: f32 = 14.0;
 pub const FOLDER_ICON_BOX: f32 = 16.0;
-pub const DRAG_OPACITY: f32 = 0.85;
 pub const TREE_INDENT: f32 = 16.0;
 pub const TREE_CHEVRON_BOX: f32 = 16.0;
 pub const TREE_CHEVRON: f32 = 9.0;
@@ -19,7 +18,7 @@ pub const TREE_FOLDER_ICON: f32 = 13.0;
 pub const TREE_FOLDER_BOX: f32 = 18.0;
 pub const PICKER_HEIGHT: f32 = 180.0;
 pub const PICKER_ROW: f32 = 24.0;
-pub const UNDO_VISIBLE_MS: u64 = 8000;
+pub const UNDO_TIMEOUT_MS: u64 = 8000;
 pub const MANY_LINKS: usize = 15;
 pub const FOLDER_MANY: &str = "This folder has a lot of bookmarks.";
 pub const LINKS_MANY: &str = "That's a lot of pages.";
@@ -28,6 +27,7 @@ pub const LINKS_MANY: &str = "That's a lot of pages.";
 pub struct Selection {
     pub selected: Vec<BookmarkId>,
     pub anchor: Option<BookmarkId>,
+    pub current: Option<BookmarkId>,
     members: HashSet<BookmarkId>,
 }
 
@@ -56,6 +56,7 @@ impl Selection {
     }
 
     pub fn click(&mut self, ids: &[BookmarkId], id: &BookmarkId, command: bool, shift: bool) {
+        self.current = Some(id.clone());
         if shift && let Some(anchor) = self.anchor.clone() {
             let from = ids.iter().position(|x| x == &anchor);
             let to = ids.iter().position(|x| x == id);
@@ -78,12 +79,18 @@ impl Selection {
     pub fn select_all(&mut self, ids: &[BookmarkId]) {
         self.set(ids.to_vec());
         self.anchor = ids.first().cloned();
+        self.current = self
+            .current
+            .take()
+            .filter(|id| self.members.contains(id))
+            .or_else(|| self.anchor.clone());
     }
 
     pub fn clear(&mut self) {
         self.selected.clear();
         self.members.clear();
         self.anchor = None;
+        self.current = None;
     }
 }
 
@@ -277,6 +284,23 @@ pub fn drop_index(ids: &[BookmarkId], moving: &[BookmarkId], index: usize) -> us
         .filter(|id| moving.contains(id))
         .count();
     index - skipped
+}
+
+pub fn row_detail(
+    tree: &BookmarkTree,
+    node: &BookmarkNode,
+    id: &BookmarkId,
+    searching: bool,
+) -> String {
+    if searching {
+        let mut path = super::edits::ancestor_titles(tree, id.as_str());
+        path.reverse();
+        return path.join(" › ");
+    }
+    match node {
+        BookmarkNode::Url { url, .. } => host_label(url),
+        BookmarkNode::Folder { children, .. } => plural(children.len(), "item"),
+    }
 }
 
 pub fn plural(count: usize, noun: &str) -> String {

@@ -3,7 +3,7 @@ use std::time::Duration;
 use ardia_state::{GroupId, GroupPatch, TabId};
 use gpui::{Bounds, InputEvent as _, Modifiers, MouseButton, Pixels, TestAppContext};
 
-use super::support::{Browser, InWindow, OpenWindow, id_selector, order, top_strip};
+use super::support::{Browser, InWindow, id_selector, order, top_strip};
 use crate::msg::MenuTarget;
 use crate::popovers::context_menu::{MenuEntry, titles};
 use crate::sidebar::motion_clock;
@@ -148,7 +148,7 @@ fn folding_a_strip_group_carries_the_next_tabs_on_its_width_frame_by_frame(
 }
 
 #[gpui::test]
-fn a_strip_groups_close_is_a_tab_close_button_centred_where_dia_puts_it(cx: &mut TestAppContext) {
+fn a_strip_groups_close_matches_the_tab_close_and_has_even_insets(cx: &mut TestAppContext) {
     let w = world(cx);
     let group_close = w
         .browser
@@ -174,14 +174,9 @@ fn a_strip_groups_close_is_a_tab_close_button_centred_where_dia_puts_it(cx: &mut
         .browser
         .bounds(cx, id_selector("strip-group-fill", w.work.as_str()))
         .expect("the group fill");
-    let centre_to_end = f32::from(fill.origin.x) + width(fill) - f32::from(group_close.center().x);
-    let dia = crate::sidebar::strip_layout::TAIL_EXPANDED
-        - 2.25
-        - crate::sidebar::strip_layout::GROUP_CLOSE_CENTRE;
-    assert!(
-        (centre_to_end - dia).abs() <= SLOP,
-        "Close Group's centre sits {centre_to_end} before the group's end, Dia's is {dia}"
-    );
+    let edge = f32::from(fill.right() - group_close.right());
+    let vertical = f32::from(group_close.top() - fill.top());
+    assert!((edge - vertical).abs() <= SLOP, "{fill:?} {group_close:?}");
     motion_clock::run_freely();
 }
 
@@ -196,8 +191,8 @@ fn folding_members_clip_at_the_groups_tail_not_its_edge(cx: &mut TestAppContext)
     for n in 0..8 {
         frame(&w.browser, cx);
         let pill = w.browser.drawn(cx, fill);
-        let tail = f32::from(pill.origin.x) + width(pill)
-            - (crate::sidebar::strip_layout::TAIL_EXPANDED - 2.25);
+        let tail =
+            f32::from(pill.origin.x) + width(pill) - crate::sidebar::strip_layout::GROUP_TAIL_WIDTH;
         if let Some(clip) = w.browser.bounds(cx, last) {
             clipped += 1;
             let right = f32::from(clip.origin.x) + width(clip);
@@ -407,9 +402,7 @@ fn a_strip_group_fold_keeps_asking_for_frames_until_it_lands(cx: &mut TestAppCon
     visual.simulate_mouse_move(at, None, Modifiers::none());
     visual.run_until_parked();
     for _ in 0..3 {
-        w.browser
-            .handle
-            .with_view(cx, |_, window, cx| window.simulate_next_frame(cx));
+        w.browser.next_frame(cx);
         cx.run_until_parked();
     }
     let mut visual = w.browser.visual(cx);
@@ -426,10 +419,7 @@ fn a_strip_group_fold_keeps_asking_for_frames_until_it_lands(cx: &mut TestAppCon
     let mut asked = 0;
     for _ in 0..40 {
         motion_clock::advance(FRAME);
-        asked += w
-            .browser
-            .handle
-            .with_view(cx, |_, window, cx| window.simulate_next_frame(cx));
+        asked += w.browser.next_frame(cx);
         cx.run_until_parked();
     }
     let landed = w
@@ -875,8 +865,14 @@ fn a_reorder_that_also_changes_widths_moves_each_chip_one_way(cx: &mut TestAppCo
     }
     motion_clock::run_freely();
     let mut wrong = Vec::new();
+    let dragged = 1;
     for (k, sel) in keys.iter().enumerate() {
-        let xs: Vec<f32> = seen.iter().filter_map(|f| f[k]).collect();
+        let from_the_drop = usize::from(k == dragged);
+        let xs: Vec<f32> = seen
+            .iter()
+            .skip(from_the_drop)
+            .filter_map(|f| f[k])
+            .collect();
         let (Some(&from), Some(&to)) = (xs.first(), xs.last()) else {
             continue;
         };

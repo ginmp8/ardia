@@ -1,6 +1,14 @@
+use crate::platform::staged_copies as plist;
+
 use std::path::{Path, PathBuf};
 
 use super::skip::ProbeStatus;
+
+#[cfg_attr(unix, path = "staged_copies/unix.rs")]
+#[cfg_attr(not(unix), path = "staged_copies/non_unix.rs")]
+mod access;
+
+use access::writable;
 
 const DEPTH: usize = 4;
 
@@ -84,50 +92,6 @@ fn installs_as_another_user() -> bool {
     !writable(parent) || !writable(app)
 }
 
-#[cfg(unix)]
-fn writable(folder: &Path) -> bool {
-    use std::os::unix::ffi::OsStrExt;
-    let Ok(path) = std::ffi::CString::new(folder.as_os_str().as_bytes()) else {
-        return false;
-    };
-    unsafe { libc::access(path.as_ptr(), libc::W_OK) == 0 }
-}
-
-#[cfg(not(unix))]
-fn writable(_: &Path) -> bool {
-    true
-}
-
-#[cfg(target_os = "macos")]
-fn bundle_version(app: &Path) -> Option<String> {
-    use objc2::rc::{Retained, autoreleasepool};
-    use objc2::{class, msg_send};
-    use objc2_foundation::NSString;
-
-    let plist = app.join("Contents/Info.plist");
-    let text = plist.to_str()?;
-    autoreleasepool(|_| {
-        let path = NSString::from_str(text);
-        let dict: Option<Retained<objc2::runtime::AnyObject>> =
-            unsafe { msg_send![class!(NSDictionary), dictionaryWithContentsOfFile: &*path] };
-        let dict = dict?;
-        let key = NSString::from_str("CFBundleVersion");
-        let value: Option<Retained<objc2::runtime::AnyObject>> =
-            unsafe { msg_send![&*dict, objectForKey: &*key] };
-        let version = value?.downcast::<NSString>().ok()?;
-        Some(version.to_string())
-    })
-}
-
-#[cfg(not(target_os = "macos"))]
-fn bundle_version(app: &Path) -> Option<String> {
-    let text = std::fs::read_to_string(app.join("Contents/Info.plist")).ok()?;
-    let after_key = text.split_once("<key>CFBundleVersion</key>")?.1;
-    let after_start = after_key.split_once("<string>")?.1;
-    let version = after_start.split_once("</string>")?.0;
-    (!version.is_empty()).then(|| version.to_owned())
-}
-
 pub(super) fn probe(target: &ProbeTarget, expected_build: &str) -> ProbeStatus {
     match root(target) {
         Root::NoUpdater => ProbeStatus::Absent,
@@ -169,7 +133,7 @@ fn app_inside(folder: &Path, depth: usize, expected_build: &str) -> Option<bool>
         }
         let path = entry.path();
         if path.extension().is_some_and(|extension| extension == "app") {
-            match bundle_version(&path) {
+            match plist::bundle_version(&path) {
                 Some(version) if version == expected_build => return Some(true),
                 Some(_) => continue,
                 None => {

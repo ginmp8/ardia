@@ -1,29 +1,16 @@
 use std::fs::{File, TryLockError};
 use std::path::Path;
 
+#[cfg(any(windows, test))]
+pub(crate) mod busy;
 #[cfg(unix)]
-mod unix;
+pub(crate) mod unix;
+#[cfg(any(windows, test))]
+pub(crate) mod version_file;
 
-#[cfg(target_os = "macos")]
-#[path = "os_fs/macos.rs"]
-mod platform;
-#[cfg(all(unix, not(target_os = "macos")))]
-#[path = "os_fs/procfs.rs"]
-mod platform;
-#[cfg(windows)]
-#[path = "os_fs/windows.rs"]
-mod platform;
-#[cfg(not(any(unix, windows)))]
-#[path = "os_fs/unsupported.rs"]
-mod platform;
-
-#[cfg(windows)]
-pub(crate) use platform::strip_verbatim_str;
-#[cfg(all(unix, not(target_os = "macos")))]
-pub use platform::{is_live_state, stat_fields};
-pub use platform::{
-    is_reparse, live_since as process_live_since, start_token as process_start_token,
-};
+use crate::platform::plugin_fs as platform;
+pub use platform::is_reparse;
+pub use platform::process::*;
 
 pub const START_SLACK_SECS: u64 = 1;
 
@@ -84,23 +71,6 @@ pub fn holder_text(pid: u32) -> String {
     }
 }
 
-pub fn holder_in(path: &Path, pid: u32) -> Option<Option<String>> {
-    let crate::opened_file::Opened::File(file, meta) =
-        crate::opened_file::open(path, crate::opened_file::Links::Refuse)
-    else {
-        return None;
-    };
-    if !meta.is_file() {
-        return None;
-    }
-    let text = String::from_utf8(crate::opened_file::read_limited(file, 128)?).ok()?;
-    if text.trim().is_empty() {
-        return Some(None);
-    }
-    let (named, token) = parse_holder(&text)?;
-    (named == pid).then(|| token.map(str::to_owned))
-}
-
 pub fn parse_holder(text: &str) -> Option<(u32, Option<&str>)> {
     let mut fields = text.split_ascii_whitespace();
     let pid = fields.next()?.parse::<u32>().ok().filter(|pid| *pid > 0)?;
@@ -108,8 +78,24 @@ pub fn parse_holder(text: &str) -> Option<(u32, Option<&str>)> {
     fields.next().is_none().then_some((pid, token))
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Swapped {
+    Done,
+    Changed,
+    Failed,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Published {
+    Exchanged,
+    Replaced,
+    Failed,
+}
+
 pub mod pointer {
     pub use super::platform::pointer::{read, remove, swap};
+    #[cfg(unix)]
+    pub use super::unix::pointer::replace_at;
 
     pub const LIMIT: usize = 4096;
 }

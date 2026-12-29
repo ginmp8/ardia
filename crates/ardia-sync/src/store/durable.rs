@@ -15,15 +15,8 @@ mod flush;
 #[path = "durable/flush_folder.rs"]
 mod flush;
 
-#[cfg(target_os = "macos")]
-#[path = "durable/macos.rs"]
-mod sync;
-#[cfg(not(target_os = "macos"))]
-#[path = "durable/sync_all.rs"]
-mod sync;
-
+use crate::platform::sync::full_fsync;
 use flush::{flush_dir, open_to_flush};
-use sync::full_fsync;
 
 pub trait Durable: Send + Sync {
     fn read(&self, path: &Path) -> io::Result<Option<Vec<u8>>>;
@@ -271,12 +264,7 @@ impl Durable for RealFs {
             Err(problem) if problem.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
             Err(problem) => return Err(problem),
         };
-        let mut names: Vec<String> = entries
-            .filter_map(|entry| entry.ok())
-            .map(|entry| entry.file_name().to_string_lossy().into_owned())
-            .collect();
-        names.sort();
-        Ok(names)
+        ardia_fs::listing::sorted_names(entries)
     }
 
     fn exists(&self, path: &Path) -> bool {

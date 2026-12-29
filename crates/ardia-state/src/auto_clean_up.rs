@@ -1,9 +1,11 @@
 use std::collections::{HashMap, HashSet};
 
+use crate::duplicate_tabs::{PageKey, same_page_key};
 use crate::groups::pinned_group_members;
 use crate::model::Millis;
 use crate::state::BrowserState;
 use crate::tab_share::{family_key, shares_tabs};
+use crate::tab_use::KeptOpen;
 use crate::tabs::Tab;
 use crate::windows::WindowKind;
 use crate::{ProfileId, TabId, WindowId};
@@ -13,80 +15,10 @@ pub const RETRY_FLOOR_MS: Millis = 1000;
 pub const MAX_CLEANED: usize = crate::closed::MAX_CLEANED;
 const HIDDEN_REPLACES_CLEANED_AFTER_MS: Millis = 24 * 60 * 60 * 1000;
 
-#[derive(Clone, Debug, Default)]
-#[cfg_attr(test, derive(PartialEq))]
-pub struct Deselected {
-    at: HashMap<std::sync::Arc<str>, Millis>,
-}
+mod deselected;
+mod times;
 
-fn family_of(t: &Tab) -> (&str, &str) {
-    (t.profile_id.as_str(), t.pin_key())
-}
-
-impl Deselected {
-    pub fn note(&mut self, s: &BrowserState, ids: &[TabId], at: Millis) {
-        if s.tabs
-            .values()
-            .any(|t| t.profile_id.as_str().contains('\u{1}'))
-        {
-            self.note_by_encoded_keys(s, ids, at);
-            return;
-        }
-        let open_families: HashSet<(&str, &str)> = s.tabs.values().map(|t| family_of(t)).collect();
-        self.at.retain(|key, _| {
-            s.tabs.contains_key(&**key)
-                || key
-                    .split_once('\u{1}')
-                    .is_some_and(|family| open_families.contains(&family))
-        });
-        let left: Vec<&Tab> = ids
-            .iter()
-            .filter_map(|id| s.tabs.get(id))
-            .map(|t| &**t)
-            .collect();
-        if left.is_empty() {
-            return;
-        }
-        let left_families: HashSet<(&str, &str)> = left.iter().map(|t| family_of(t)).collect();
-        for t in &left {
-            self.at.insert(std::sync::Arc::from(family_key(t)), at);
-        }
-        for t in s.tabs.values() {
-            if left_families.contains(&family_of(t)) {
-                self.at.insert(std::sync::Arc::from(t.id.as_str()), at);
-            }
-        }
-    }
-
-    fn note_by_encoded_keys(&mut self, s: &BrowserState, ids: &[TabId], at: Millis) {
-        let open: HashSet<String> = s
-            .tabs
-            .values()
-            .flat_map(|t| [t.id.as_str().to_owned(), family_key(t)])
-            .collect();
-        self.at.retain(|key, _| open.contains(&**key));
-        let left: HashSet<String> = ids
-            .iter()
-            .filter_map(|id| s.tabs.get(id))
-            .map(|t| family_key(t))
-            .collect();
-        if left.is_empty() {
-            return;
-        }
-        for key in &left {
-            self.at.insert(std::sync::Arc::from(key.as_str()), at);
-        }
-        for t in s.tabs.values() {
-            if left.contains(&family_key(t)) {
-                self.at.insert(std::sync::Arc::from(t.id.as_str()), at);
-            }
-        }
-    }
-
-    fn of(&self, key: &str) -> Millis {
-        self.at.get(key).copied().unwrap_or(0)
-    }
-}
+pub use deselected::Deselected;
 
 pub fn active_tab_in(
     s: &BrowserState,
@@ -122,43 +54,18 @@ pub fn deselected_tabs(s: &BrowserState, prev: &BrowserState) -> Vec<TabId> {
 }
 
 pub fn settle(next: &mut BrowserState, prev: &BrowserState, now: Millis) -> bool {
-    settle_changes(next, prev, now, false)
+    settle_changes(next, prev, now)
 }
 
-pub(crate) fn settle_changes(
-    next: &mut BrowserState,
-    prev: &BrowserState,
-    now: Millis,
-    plain: bool,
-) -> bool {
-    if !plain {
-        next.lookups.independent_tab_families = false;
-    }
+pub(crate) fn settle_changes(next: &mut BrowserState, prev: &BrowserState, now: Millis) -> bool {
     if std::sync::Arc::ptr_eq(&next.windows, &prev.windows) {
         return false;
     }
     let left = deselected_tabs(next, prev);
     if !left.is_empty() {
-        if next.lookups.independent_tab_families {
-            let deselected = std::sync::Arc::make_mut(&mut next.deselected);
-            for id in &left {
-                if let Some(tab) = next.tabs.get(id) {
-                    deselected
-                        .at
-                        .insert(std::sync::Arc::from(family_key(tab)), now);
-                    deselected.at.insert(std::sync::Arc::from(id.as_str()), now);
-                }
-            }
-        } else {
-            let mut deselected = (*next.deselected).clone();
-            deselected.note(next, &left, now);
-            next.deselected = std::sync::Arc::new(deselected);
-            next.lookups.independent_tab_families = plain
-                && next
-                    .tabs
-                    .values()
-                    .all(|t| t.pin_key.is_none() && !t.profile_id.as_str().contains('\u{1}'));
-        }
+        let mut deselected = (*next.deselected).clone();
+        deselected.note(next, &left, now);
+        next.deselected = std::sync::Arc::new(deselected);
     }
     let gone = next
         .closed
@@ -268,6 +175,7 @@ struct Inactivity<'a> {
     grouped: HashSet<TabId>,
     in_split: HashSet<TabId>,
     kept: HashSet<String>,
+    open: KeptOpen<'a>,
 }
 
 impl<'a> Inactivity<'a> {
@@ -282,6 +190,7 @@ impl<'a> Inactivity<'a> {
                 .collect(),
             in_split: s.splits.values().flat_map(|v| v.tab_ids()).collect(),
             kept: protected_families(s),
+            open: KeptOpen::of(s),
         }
     }
 
@@ -289,7 +198,7 @@ impl<'a> Inactivity<'a> {
         Some(&t.id) == self.active.as_ref()
             || self.kept.contains(&family_key(t))
             || s.in_pinned_container(t.id.as_str())
-            || t.live.audible
+            || self.open.keeps(&t.id)
     }
 
     fn expires(&self, s: &BrowserState, t: &Tab) -> bool {
@@ -322,14 +231,6 @@ fn swept_view(s: &BrowserState, window: &WindowId, profile: Option<&ProfileId>) 
         .collect()
 }
 
-pub(crate) fn without_fragment(url: &str) -> &str {
-    match url.split_once('#') {
-        Some((_, fragment)) if fragment.starts_with('/') || fragment.starts_with("!/") => url,
-        Some((page, _)) => page,
-        None => url,
-    }
-}
-
 pub fn candidates(
     s: &BrowserState,
     window: &WindowId,
@@ -356,18 +257,14 @@ fn candidates_with(
         .collect();
     let mut out: HashSet<TabId> = HashSet::new();
     if include_duplicates {
-        let mut by_page: Vec<(&str, Vec<&Tab>)> = Vec::new();
+        let mut by_page: HashMap<PageKey<'_>, Vec<&Tab>> = HashMap::new();
         for t in &tabs {
             if t.url.is_empty() {
                 continue;
             }
-            let key = without_fragment(&t.url);
-            match by_page.iter_mut().find(|(k, _)| *k == key) {
-                Some((_, same)) => same.push(t),
-                None => by_page.push((key, vec![t])),
-            }
+            by_page.entry(same_page_key(&t.url)).or_default().push(t);
         }
-        for (_, same) in &by_page {
+        for same in by_page.values() {
             if same.len() < 2 {
                 continue;
             }
@@ -443,51 +340,73 @@ fn hidden_candidates(
     ids
 }
 
-pub fn hidden_sweep_limits(
+fn fill_room(
+    oldest_first: Vec<TabId>,
+    room: usize,
+    safe_to_close: &dyn Fn(Vec<TabId>) -> Vec<TabId>,
+) -> Vec<TabId> {
+    let mut waiting = oldest_first.into_iter();
+    let mut closing = Vec::new();
+    while closing.len() < room {
+        let next: Vec<TabId> = waiting.by_ref().take(room - closing.len()).collect();
+        if next.is_empty() {
+            break;
+        }
+        closing.extend(safe_to_close(next));
+    }
+    closing
+}
+
+pub fn hidden_sweep(
     s: &BrowserState,
     inactive_for: Millis,
     now: Millis,
-) -> Vec<(WindowId, usize)> {
+    safe_to_close: &dyn Fn(Vec<TabId>) -> Vec<TabId>,
+) -> Vec<(WindowId, Vec<TabId>)> {
     let last = LastUse::of(s);
-    let mut queue: Vec<(WindowId, &Tab)> = s
+    let mut queue: Vec<(&WindowId, &Tab)> = s
         .window_order
         .iter()
         .flat_map(|window| {
             hidden_candidates(s, window, inactive_for, now)
                 .into_iter()
-                .filter_map(|id| s.tabs.get(&id).map(|t| (window.clone(), t.as_ref())))
+                .filter_map(move |id| s.tabs.get(&id).map(|t| (window, t.as_ref())))
         })
         .collect();
     queue.sort_by_key(|(_, t)| last.last_used(t));
-    let mut room: HashMap<String, usize> = HashMap::new();
-    let mut limits: Vec<(WindowId, usize)> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
+    let mut lists: Vec<(Option<&WindowId>, usize, Vec<TabId>)> = Vec::new();
     for (window, tab) in queue {
         if !seen.insert(family_key(tab)) {
             continue;
         }
-        let list = if s
+        let private = s
             .windows
-            .get(&window)
+            .get(window)
             .is_some_and(|w| w.kind == WindowKind::Incognito)
-        {
-            window.as_str().to_owned()
-        } else {
-            String::new()
-        };
-        let left = *room
-            .entry(list.clone())
-            .or_insert_with(|| hidden_cleaned_room(s, &window, now));
-        if left == 0 {
-            continue;
-        }
-        room.insert(list, left - 1);
-        match limits.iter_mut().find(|(w, _)| *w == window) {
-            Some((_, n)) => *n += 1,
-            None => limits.push((window, 1)),
+            .then_some(window);
+        match lists.iter_mut().find(|(owner, _, _)| *owner == private) {
+            Some((_, _, tabs)) => tabs.push(tab.id.clone()),
+            None => lists.push((
+                private,
+                hidden_cleaned_room(s, window, now),
+                vec![tab.id.clone()],
+            )),
         }
     }
-    limits
+    let mut closing: Vec<(WindowId, Vec<TabId>)> = Vec::new();
+    for (_, room, oldest_first) in lists {
+        for id in fill_room(oldest_first, room, safe_to_close) {
+            let Some(tab) = s.tabs.get(&id) else {
+                continue;
+            };
+            match closing.iter_mut().find(|(w, _)| *w == tab.window_id) {
+                Some((_, tabs)) => tabs.push(id),
+                None => closing.push((tab.window_id.clone(), vec![id])),
+            }
+        }
+    }
+    closing
 }
 
 pub fn next_clean_up_at(
@@ -532,48 +451,17 @@ pub fn next_auto_clean_up_at(
 }
 
 pub fn timer_delay(at: Millis, now: Millis, swept: bool) -> Millis {
-    (at - now).max(if swept { RETRY_FLOOR_MS } else { 0 })
-}
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct Sweep {
-    pub tabs: Vec<TabId>,
-    pub hidden_profile_tabs: usize,
+    at.saturating_sub(now)
+        .max(if swept { RETRY_FLOOR_MS } else { 0 })
 }
 
 pub fn window_sweep(
     s: &BrowserState,
     window: &WindowId,
     inactive_for: Millis,
-    hidden_up_to: Option<usize>,
     now: Millis,
-) -> Sweep {
-    let shown = match hidden_up_to {
-        Some(_) => Vec::new(),
-        None => candidates_with(s, window, inactive_for, now, None, false),
-    };
-    let hidden = match hidden_up_to {
-        Some(limit) => {
-            let mut ids = hidden_candidates(s, window, inactive_for, now);
-            ids.truncate(limit);
-            ids
-        }
-        None => Vec::new(),
-    };
-    let showing = s.windows.get(window).map(|w| w.profile_id.clone());
-    let tabs: Vec<TabId> = shown.into_iter().chain(hidden).collect();
-    let hidden_profile_tabs = tabs
-        .iter()
-        .filter(|id| {
-            s.tabs
-                .get(*id)
-                .is_some_and(|t| Some(&t.profile_id) != showing.as_ref())
-        })
-        .count();
-    Sweep {
-        tabs,
-        hidden_profile_tabs,
-    }
+) -> Vec<TabId> {
+    candidates_with(s, window, inactive_for, now, None, false)
 }
 
 #[cfg(test)]
@@ -631,6 +519,13 @@ mod tests {
             }));
         }
         (window, tabs)
+    }
+
+    #[test]
+    fn timer_delay_saturates_before_applying_the_retry_floor() {
+        assert_eq!(timer_delay(i64::MIN, 2, true), RETRY_FLOOR_MS);
+        assert_eq!(timer_delay(i64::MIN, 2, false), 0);
+        assert_eq!(timer_delay(i64::MAX, -1, false), i64::MAX);
     }
 
     #[test]
@@ -759,6 +654,25 @@ mod tests {
     }
 
     #[test]
+    fn manual_clean_up_keeps_distinct_query_slashes() {
+        let store = BrowserStore::in_memory(BrowserState::default(), IdGen::with_launch("queries"));
+        let (window, tabs) = window_with(
+            &store,
+            WindowKind::Main,
+            &[
+                "https://app.test/x?q=/",
+                "https://app.test/x?q=",
+                "https://app.test/#/search?q=/",
+                "https://app.test/#/search?q=",
+                "https://app.test/x/?q=1",
+                "https://app.test/x?q=1",
+            ],
+        );
+        let manual = store.read(|s| clean_up_candidates(s, window.as_str(), 24 * HOUR, T0 + HOUR));
+        assert_eq!(manual, vec![tabs[4].clone()]);
+    }
+
+    #[test]
     fn auto_clean_up_does_not_close_recent_duplicate_or_hash_route_tabs() {
         let store = BrowserStore::in_memory(BrowserState::default(), IdGen::with_launch("recent"));
         let (window, tabs) = window_with(
@@ -768,14 +682,14 @@ mod tests {
                 "https://app.test/#/inbox",
                 "https://app.test/#/settings",
                 "https://app.test/doc",
-                "https://app.test/doc#section",
+                "https://app.test/doc/#",
             ],
         );
         let thirty_days = 30 * 24 * HOUR;
         let half_hour_later = T0 + 30 * 60 * 1000;
-        let sweep = store.read(|s| window_sweep(s, &window, thirty_days, None, half_hour_later));
+        let sweep = store.read(|s| window_sweep(s, &window, thirty_days, half_hour_later));
         assert!(
-            sweep.tabs.is_empty(),
+            sweep.is_empty(),
             "recent duplicate and hash-route tabs must not auto-close before the inactivity window"
         );
 
@@ -786,12 +700,11 @@ mod tests {
         assert!(manual.contains(&tabs[2]));
 
         let after_thirty_days = T0 + thirty_days + HOUR;
-        let expired =
-            store.read(|s| window_sweep(s, &window, thirty_days, None, after_thirty_days));
-        assert!(expired.tabs.contains(&tabs[0]));
-        assert!(expired.tabs.contains(&tabs[1]));
-        assert!(expired.tabs.contains(&tabs[2]));
-        assert!(!expired.tabs.contains(&tabs[3]));
+        let expired = store.read(|s| window_sweep(s, &window, thirty_days, after_thirty_days));
+        assert!(expired.contains(&tabs[0]));
+        assert!(expired.contains(&tabs[1]));
+        assert!(expired.contains(&tabs[2]));
+        assert!(!expired.contains(&tabs[3]));
     }
 
     #[test]
@@ -826,5 +739,186 @@ mod tests {
             5,
             "the family stays while t1 holds it"
         );
+    }
+
+    fn ids(range: std::ops::Range<usize>) -> Vec<TabId> {
+        range.map(|n| TabId::new(format!("t{n}"))).collect()
+    }
+
+    #[test]
+    fn kept_tabs_take_no_place_whatever_is_kept_and_however_much_room_there_is() {
+        use std::cell::RefCell;
+
+        const TABS: usize = 9;
+        let tabs = ids(0..TABS);
+        for room in 0..=TABS + 1 {
+            for kept in 0u32..1 << TABS {
+                let keeps =
+                    |id: &TabId| kept >> tabs.iter().position(|t| t == id).unwrap() & 1 == 1;
+                let asked = RefCell::new(Vec::new());
+                let closed = fill_room(tabs.clone(), room, &|next| {
+                    assert!(!next.is_empty());
+                    asked.borrow_mut().extend(next.clone());
+                    next.into_iter().filter(|id| !keeps(id)).collect()
+                });
+                let ordinary: Vec<TabId> = tabs.iter().filter(|t| !keeps(t)).cloned().collect();
+                let expected = &ordinary[..room.min(ordinary.len())];
+                assert_eq!(closed, expected, "room {room}, kept {kept:b}");
+                let asked = asked.into_inner();
+                assert_eq!(asked, tabs[..asked.len()], "each once, oldest first");
+                assert!(
+                    asked.iter().filter(|t| !keeps(t)).count() <= room,
+                    "a tab with no place left isn't asked about: room {room}, kept {kept:b}"
+                );
+            }
+        }
+    }
+
+    fn hidden_world(room: usize, shared: bool) -> (BrowserState, Vec<String>) {
+        use crate::settings::SettingsPatch;
+
+        let store = BrowserStore::in_memory(BrowserState::default(), IdGen::with_launch("room"));
+        let (first, _) = window_with(&store, WindowKind::Main, &["https://front.test/"]);
+        let (second, _) = window_with(&store, WindowKind::Main, &["https://other-front.test/"]);
+        let act = |action, at| store.dispatch_at(action, at).expect("runs");
+        act(
+            Action::UpdateSettings {
+                patch: SettingsPatch::new().set("shareTabsAcrossWindows", shared),
+                from_sync: false,
+            },
+            T0,
+        );
+        let open = |window: &WindowId, url: String, at| {
+            act(
+                Action::NewTab {
+                    window: window.clone(),
+                    tab: NewTab {
+                        url: Some(url),
+                        background: true,
+                        ..NewTab::default()
+                    },
+                },
+                at,
+            );
+        };
+        let recent = MAX_CLEANED - room;
+        for n in 0..recent {
+            open(&first, format!("https://recent-{n}.test/"), T0);
+        }
+        let tabs = store.read(|s| {
+            s.tabs
+                .values()
+                .filter(|t| t.window_id == first && t.url.starts_with("https://recent-"))
+                .map(|t| t.id.clone())
+                .collect::<Vec<_>>()
+        });
+        act(Action::CleanUpTabs { tabs }, T0 + 9 * HOUR);
+        let urls: Vec<String> = (0..6).map(|n| format!("https://old-{n}.test/")).collect();
+        for (n, url) in urls.iter().enumerate() {
+            let window = if n % 2 == 0 { &first } else { &second };
+            open(window, url.clone(), T0 + n as Millis);
+        }
+        act(
+            Action::CreateProfileAs {
+                id: ProfileId::new("work"),
+                name: "Work".into(),
+                color: None,
+                icon: None,
+            },
+            T0 + 10,
+        );
+        for window in [&first, &second] {
+            act(
+                Action::SwitchProfile {
+                    window: window.clone(),
+                    profile: ProfileId::new("work"),
+                },
+                T0 + 11,
+            );
+        }
+        let state = store.read(BrowserState::clone);
+        assert_eq!(state.closed.cleaned_tabs.len(), recent);
+        (state, urls)
+    }
+
+    #[test]
+    fn a_hidden_profiles_ordinary_tabs_go_as_if_the_kept_ones_were_not_there() {
+        let now = T0 + 10 * HOUR;
+        for shared in [false, true] {
+            for room in 0..=4 {
+                let (state, urls) = hidden_world(room, shared);
+                for kept in 0u32..1 << urls.len() {
+                    let keeps = |url: &str| {
+                        urls.iter()
+                            .position(|u| u == url)
+                            .is_none_or(|n| kept >> n & 1 == 1)
+                    };
+                    let safe = |tabs: Vec<TabId>| -> Vec<TabId> {
+                        tabs.into_iter()
+                            .filter(|id| !keeps(&state.tabs[id].url))
+                            .collect()
+                    };
+                    let swept = hidden_sweep(&state, HOUR, now, &safe);
+                    let store = BrowserStore::in_memory(state.clone(), IdGen::with_launch("sweep"));
+                    for (window, tabs) in swept {
+                        assert!(tabs.iter().all(|id| state.tabs[id].window_id == window));
+                        store
+                            .dispatch_at(Action::CleanUpTabs { tabs }, now)
+                            .expect("clean up");
+                    }
+                    let after = store.snapshot();
+                    let gone: Vec<&String> = urls
+                        .iter()
+                        .filter(|url| !after.tabs.values().any(|t| t.url == **url))
+                        .collect();
+                    let expected: Vec<&String> =
+                        urls.iter().filter(|url| !keeps(url)).take(room).collect();
+                    let case = format!("shared {shared}, room {room}, kept {kept:b}");
+                    assert_eq!(gone, expected, "{case}");
+                    let recent = after
+                        .closed
+                        .cleaned_tabs
+                        .iter()
+                        .filter(|c| c.tab.url.starts_with("https://recent-"))
+                        .count();
+                    assert_eq!(recent, MAX_CLEANED - room, "no recent entry goes: {case}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_private_windows_hidden_tabs_use_the_room_of_its_own_list() {
+        let now = T0 + 10 * HOUR;
+        let (mut state, urls) = hidden_world(2, false);
+        let private = state
+            .tabs
+            .values()
+            .find(|t| t.url == urls[1])
+            .map(|t| t.window_id.clone())
+            .expect("the second window");
+        let windows = std::sync::Arc::make_mut(&mut state.windows);
+        std::sync::Arc::make_mut(&mut windows[&private]).kind = WindowKind::Incognito;
+        for kept in 0u32..1 << urls.len() {
+            let ordinary = |n: &usize| kept >> n & 1 == 0;
+            let safe = |tabs: Vec<TabId>| -> Vec<TabId> {
+                tabs.into_iter()
+                    .filter(|id| {
+                        let place = urls.iter().position(|u| *u == state.tabs[id].url);
+                        place.as_ref().is_some_and(ordinary)
+                    })
+                    .collect()
+            };
+            let mut closing: Vec<usize> = hidden_sweep(&state, HOUR, now, &safe)
+                .into_iter()
+                .flat_map(|(_, tabs)| tabs)
+                .filter_map(|id| urls.iter().position(|u| *u == state.tabs[&id].url))
+                .collect();
+            closing.sort_unstable();
+            let mut expected: Vec<usize> = [0, 2, 4].into_iter().filter(ordinary).take(2).collect();
+            expected.extend([1, 3, 5].into_iter().filter(ordinary));
+            expected.sort_unstable();
+            assert_eq!(closing, expected, "kept {kept:b}");
+        }
     }
 }
