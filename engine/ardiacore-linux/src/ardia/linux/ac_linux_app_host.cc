@@ -32,6 +32,7 @@
 #include "ardia/desktop/ac_desktop_extension_windows.h"
 #include "ardia/desktop/ac_desktop_host_core.h"
 #include "ardia/desktop/ac_desktop_link_to_copy.h"
+#include "ardia/desktop/ac_desktop_private_links.h"
 #include "ardia/desktop/ac_desktop_swipe_back.h"
 #include "ardia/desktop/ac_desktop_ruleset_hold.h"
 #include "ardia/desktop/ac_desktop_profile_ops.h"
@@ -742,6 +743,7 @@ class LinuxAppHost : public BrowserCollectionObserver,
           }
         },
         weak_factory_.GetWeakPtr());
+    ardia::desktop::InstallDesktopPrivateLinks(emit_bridge);
     ardia::desktop::InstallDesktopExtensionInstallPrompt(emit_bridge);
     ardia::desktop::InstallDesktopExtensionSidePanel(emit_bridge);
     ardia::desktop::InstallDesktopExtensionRequests(

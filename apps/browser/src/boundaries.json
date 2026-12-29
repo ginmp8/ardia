@@ -302,6 +302,17 @@
       ]
     },
     {
+      "id": "chromium-navigation:openLinkInIncognito",
+      "source": "frame",
+      "guard": "A link's address, taken only from a navigation the person started for a private window, never a page's own; http(s) and file only, up to 32 KiB, and it always opens in a private window",
+      "checks": [
+        "engine/patches/chromium-linux-private-links.patch#!params->is_renderer_initiated && params->user_gesture",
+        "engine/ardiacore-desktop/tests/test_desktop_layer.py#test_a_private_link_goes_to_the_app_instead_of_a_window_chromium_makes",
+        "crates/ardia-app/src/peek_links.rs#fn private_link_url"
+      ],
+      "detected": false
+    },
+    {
       "id": "chromium-page-message:peek",
       "source": "frame",
       "guard": "Needs a native left mouse-up over this view with matching modifiers, used once; other-site peeks main frame only; http(s) only",

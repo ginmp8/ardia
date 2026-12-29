@@ -20,6 +20,7 @@
 #include "ardia/desktop/ac_desktop_extension_view_policy.h"
 #include "ardia/desktop/ac_desktop_extension_windows_policy.h"
 #include "ardia/desktop/ac_desktop_page_keys.h"
+#include "ardia/desktop/ac_desktop_private_links.h"
 #include "ardia/desktop/ac_desktop_ruleset_hold.h"
 #include "ardia/desktop/ac_desktop_swipe_back.h"
 #include "ardia/desktop/ac_desktop_tab_calls.h"
@@ -703,6 +704,10 @@ void Host::Start() {
   InstallAutoplayPolicy();
   ardia::desktop::InstallDesktopNavigationHold();
   ardia::desktop::InstallDesktopSwipeBack(base::BindRepeating(&AskQuestion));
+  ardia::desktop::InstallDesktopPrivateLinks(
+      base::BindRepeating([](base::DictValue event) {
+        Emit("bridge", std::move(event));
+      }));
   StartRendererEfficiency();
   browsers_observation_.Observe(GlobalBrowserCollection::GetInstance());
   extension_windows_.Enable();

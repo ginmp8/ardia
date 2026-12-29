@@ -1,7 +1,7 @@
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use ardia_engine::{BrowserEngine, EngineError, EngineTabId, PageMessage};
+use ardia_engine::{BrowserEngine, EngineError, EngineTabId, LinkActivation, PageMessage};
 use ardia_state::settings::{PeekModifier, SplitLinkModifier};
 use ardia_state::splits::SplitSide;
 use ardia_state::windows::WindowKind;
@@ -75,6 +75,7 @@ pub enum EngineLinkOpen {
     Link(LinkAction),
     Window,
     Background,
+    Private,
 }
 
 pub fn engine_link_open(data: &Value) -> Option<(EngineLinkOpen, String)> {
@@ -84,11 +85,15 @@ pub fn engine_link_open(data: &Value) -> Option<(EngineLinkOpen, String)> {
     if data.get("userGesture").and_then(Value::as_bool) != Some(true) {
         return None;
     }
-    let url = data
-        .get("url")
-        .and_then(Value::as_str)
-        .filter(|url| url.len() <= MAX_PEEK_URL && web_url(url))?;
-    let open = match data.get("disposition").and_then(Value::as_str)? {
+    let url = data.get("url").and_then(Value::as_str)?;
+    let disposition = data.get("disposition").and_then(Value::as_str)?;
+    if disposition == "incognito" {
+        return private_link_url(url).then(|| (EngineLinkOpen::Private, url.to_owned()));
+    }
+    if url.len() > MAX_PEEK_URL || !web_url(url) {
+        return None;
+    }
+    let open = match disposition {
         "peek" => EngineLinkOpen::Link(LinkAction::Peek),
         "split" => EngineLinkOpen::Link(LinkAction::Split),
         "window" => EngineLinkOpen::Window,
@@ -96,6 +101,13 @@ pub fn engine_link_open(data: &Value) -> Option<(EngineLinkOpen, String)> {
         _ => return None,
     };
     Some((open, url.to_owned()))
+}
+
+fn private_link_url(url: &str) -> bool {
+    let file = url
+        .get(..7)
+        .is_some_and(|scheme| scheme.eq_ignore_ascii_case("file://"));
+    (file || web_url(url)) && crate::links::is_openable(url)
 }
 
 pub fn link_keys(state: &BrowserState) -> (&'static str, &'static str) {
@@ -362,6 +374,9 @@ impl AppCoordinator {
             return;
         };
         let Some(tab) = self.state_tab(engine_tab) else {
+            if open == EngineLinkOpen::Private {
+                self.open_private_link(None, url);
+            }
             return;
         };
         match open {
@@ -371,6 +386,7 @@ impl AppCoordinator {
             EngineLinkOpen::Link(action) => self.open_link(tab, action, url, click),
             EngineLinkOpen::Window => self.open_link_window(&tab, url),
             EngineLinkOpen::Background => self.open_link_background(&tab, url),
+            EngineLinkOpen::Private => self.open_private_link(Some(&tab), url),
         }
     }
 
@@ -412,6 +428,45 @@ impl AppCoordinator {
         };
         if let Err(problem) = self.dispatch_action(action) {
             log::debug!("a link didn't open in a new window: {problem}");
+        }
+    }
+
+    fn open_private_link(&self, source: Option<&TabId>, url: String) {
+        let state = self.store.snapshot();
+        let profile = source.and_then(|tab| state.tab(tab.as_str())).map_or_else(
+            || state.last_active_profile(),
+            |listed| listed.profile_id.suggestion_source(),
+        );
+        let open = state
+            .focus_order
+            .iter()
+            .chain(state.window_order.iter())
+            .filter_map(|id| state.windows.get(id))
+            .find(|w| {
+                w.kind == WindowKind::Incognito && w.profile_id.incognito_original() == profile
+            });
+        let Some(private) = open else {
+            if let Err(problem) = self.dispatch_action(Action::OpenWindow {
+                kind: WindowKind::Incognito,
+                profile: Some(profile),
+                url: Some(url),
+                frame: None,
+            }) {
+                log::warn!("a link didn't open in a new private window: {problem}");
+            }
+            return;
+        };
+        match self.dispatch_action(Action::NewTab {
+            window: private.id.clone(),
+            tab: ardia_state::actions::NewTab {
+                url: Some(url),
+                profile: Some(private.profile_id.clone()),
+                require_profile: Some(private.profile_id.clone()),
+                ..ardia_state::actions::NewTab::default()
+            },
+        }) {
+            Ok(_) => self.focus_existing_link_window(private.id.clone(), LinkActivation::Normal),
+            Err(problem) => log::warn!("a link didn't open in the private window: {problem}"),
         }
     }
 
@@ -832,6 +887,160 @@ mod tests {
             opened[0].profile_id.incognito_original(),
             personal,
             "it keeps the private window's own profile, not the last active one"
+        );
+    }
+
+    fn private_windows(state: &BrowserState) -> Vec<&ardia_state::windows::BrowserWindow> {
+        state
+            .windows
+            .values()
+            .filter(|w| w.kind == WindowKind::Incognito)
+            .map(|w| w.as_ref())
+            .collect()
+    }
+
+    fn page_urls(state: &BrowserState, window: &ardia_state::WindowId) -> Vec<String> {
+        state
+            .window(window.as_str())
+            .into_iter()
+            .flat_map(|w| w.tab_ids.iter())
+            .filter_map(|tab| state.tab(tab.as_str()))
+            .map(|tab| tab.url.clone())
+            .collect()
+    }
+
+    #[test]
+    fn open_link_in_incognito_opens_a_focused_private_window_and_the_next_link_joins_it() {
+        let live = Live::new("engine-private-link");
+        let personal = live.app.store().snapshot().profile_order[0].clone();
+        live.engine_asks("incognito", "https://example.com/first");
+        let state = live.app.store().snapshot();
+        let private = private_windows(&state);
+        assert_eq!(private.len(), 1, "a private window opened");
+        let private = private[0].id.clone();
+        assert_eq!(
+            state
+                .window(private.as_str())
+                .map(|w| w.profile_id.incognito_original()),
+            Some(personal)
+        );
+        assert_eq!(
+            page_urls(&state, &private),
+            ["https://example.com/first".to_owned()]
+        );
+        assert_eq!(state.focus_order.first(), Some(&private));
+        assert_eq!(
+            state.tab(live.tab.as_str()).map(|t| t.url.as_str()),
+            Some("https://source.example/")
+        );
+
+        live.open(Action::FocusWindow {
+            window: live.window.clone(),
+        });
+        live.app.take_effects();
+        live.engine_asks("incognito", "file:///tmp/second%20page.html");
+        let state = live.app.store().snapshot();
+        assert_eq!(private_windows(&state).len(), 1, "no second private window");
+        assert_eq!(
+            page_urls(&state, &private),
+            [
+                "https://example.com/first".to_owned(),
+                "file:///tmp/second%20page.html".to_owned()
+            ]
+        );
+        assert_eq!(
+            state.active_tab(private.as_str()).map(|t| t.url.as_str()),
+            Some("file:///tmp/second%20page.html")
+        );
+        assert_eq!(state.focus_order.first(), Some(&private));
+        assert!(
+            live.app.take_effects().iter().any(|effect| matches!(
+                effect,
+                crate::coordinator::ShellEffect::FocusWindow { window } if *window == private
+            )),
+            "the private window comes to the front"
+        );
+    }
+
+    #[test]
+    fn a_private_link_opens_web_and_file_addresses_of_any_length_and_nothing_else() {
+        let live = Live::new("engine-private-link-kinds");
+        for refused in [
+            "javascript:alert(1)",
+            "data:text/html,hi",
+            "chrome://settings/",
+            "https://example.com/\nsecond-line",
+        ] {
+            live.engine_asks("incognito", refused);
+        }
+        live.engine_sends(
+            &live.tab,
+            json!({ "url": "https://example.com/unasked", "disposition": "incognito" }),
+        );
+        assert!(private_windows(&live.app.store().snapshot()).is_empty());
+        let long = format!("https://example.com/{}", "a".repeat(MAX_PEEK_URL));
+        live.engine_asks("incognito", &long);
+        let state = live.app.store().snapshot();
+        let private = private_windows(&state);
+        assert_eq!(private.len(), 1);
+        assert_eq!(page_urls(&state, &private[0].id), [long]);
+    }
+
+    #[test]
+    fn a_private_link_never_joins_another_profiles_private_window() {
+        let live = Live::new("engine-private-link-profile");
+        let personal = live.app.store().snapshot().profile_order[0].clone();
+        let work = live
+            .open(Action::CreateProfile {
+                name: "Work".into(),
+                color: None,
+                icon: None,
+            })
+            .profile
+            .expect("a profile");
+        let other = live
+            .open(Action::OpenWindow {
+                kind: WindowKind::Incognito,
+                profile: Some(work),
+                url: Some("https://work.example/".into()),
+                frame: None,
+            })
+            .window
+            .expect("work's private window");
+        live.engine_asks("incognito", "https://example.com/mine");
+        let state = live.app.store().snapshot();
+        let mine: Vec<_> = private_windows(&state)
+            .into_iter()
+            .filter(|w| w.id != other)
+            .collect();
+        assert_eq!(mine.len(), 1);
+        assert_eq!(mine[0].profile_id.incognito_original(), personal);
+        assert_eq!(
+            page_urls(&state, &other),
+            ["https://work.example/".to_owned()]
+        );
+    }
+
+    #[test]
+    fn a_private_link_from_a_page_the_app_does_not_list_still_opens_privately() {
+        let live = Live::new("engine-private-link-unlisted");
+        live.engine
+            .emit(ardia_engine::EngineEvent::Service(ardia_engine::ServiceEvent {
+                topic: ENGINE_LINK_TOPIC.into(),
+                profile: None,
+                off_the_record: false,
+                payload: json!({
+                    "tab": 4_000_000_u64,
+                    "data": { "url": "https://example.com/from-popup", "disposition": "incognito", "userGesture": true }
+                }),
+            }));
+        live.pump();
+        let state = live.app.store().snapshot();
+        let private = private_windows(&state);
+        assert_eq!(private.len(), 1);
+        assert_eq!(
+            page_urls(&state, &private[0].id),
+            ["https://example.com/from-popup".to_owned()]
         );
     }
 

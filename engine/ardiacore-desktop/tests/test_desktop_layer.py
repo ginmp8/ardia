@@ -17,8 +17,8 @@ CHROMIUM_HEADERS = ('ac_desktop_clipboard.h', 'ac_desktop_crash.h', 'ac_desktop_
                     'ac_desktop_engine_api.h', 'ac_desktop_engine_ops.h', 'ac_desktop_extension_requests.h',
                     'ac_desktop_extension_view.h',
                     'ac_desktop_extension_windows.h', 'ac_desktop_host_core.h', 'ac_desktop_link_to_copy.h',
-                    'ac_desktop_pip.h', 'ac_desktop_platform.h', 'ac_desktop_profile_ops.h',
-                    'ac_desktop_sleep_core.h', 'ac_desktop_swipe_back.h', 'ac_desktop_tab_observer.h',
+                    'ac_desktop_pip.h', 'ac_desktop_platform.h', 'ac_desktop_private_links.h',
+                    'ac_desktop_profile_ops.h', 'ac_desktop_sleep_core.h', 'ac_desktop_swipe_back.h', 'ac_desktop_tab_observer.h',
                     'ac_desktop_tab_calls.h', 'ac_desktop_tab_policy.h',
                     'ac_desktop_window_ops.h')
 FORBIDDEN_INCLUDE = re.compile(r'#include [<"](unistd\.h|fcntl\.h|sys/|windows\.h|dwmapi\.h|gtk|gio/|glib|dbus/|ui/ozone|ui/gtk|'
@@ -4637,6 +4637,160 @@ int main() {
             self.assertEqual(built.returncode, 0, built.stderr)
             ran = subprocess.run([str(binary)], capture_output=True, text=True, timeout=60)
             self.assertEqual(ran.returncode, 0, ran.stderr)
+
+
+ONLY_THE_LINUX_WEB_SHELL_INSTALLS = frozenset({
+    'g_ardia_devtools_dock_changed',
+    'g_ardia_linux_auto_pip_allowed',
+    'g_ardia_linux_auto_pip_requested',
+    'g_ardia_linux_borderless_frame',
+    'g_ardia_linux_companion_owner',
+    'g_ardia_linux_compositor_decoration_changed',
+    'g_ardia_linux_devtools_open_url',
+    'g_ardia_linux_devtools_opened_tab',
+    'g_ardia_linux_drag_ended',
+    'g_ardia_linux_frameless_app',
+    'g_ardia_linux_is_companion',
+    'g_ardia_linux_keeps_picture_in_picture',
+    'g_ardia_linux_minimum_size',
+    'g_ardia_linux_page_host_binder',
+    'g_ardia_linux_pins_window_size',
+    'g_ardia_linux_renderer_responsive',
+    'g_ardia_linux_renderer_unresponsive',
+    'g_ardia_linux_shell_passes_point',
+    'g_ardia_linux_target_url',
+    'g_ardia_linux_tiled_edges_changed',
+    'g_ardia_linux_unhandled_key',
+    'g_ardia_linux_video_overlay',
+    'g_ardia_linux_window_tab_count',
+    'g_ardia_native_messaging_manifest',
+    'g_ardia_will_create_subresource_url_loader_factory',
+})
+ONLY_THE_WINDOWS_WEB_SHELL_INSTALLS = frozenset({
+    'g_ardia_linux_companion_owner',
+    'g_ardia_linux_is_companion',
+    'g_ardia_linux_present_companion',
+    'g_ardia_linux_shell_passes_point',
+    'g_ardia_linux_window_tab_count',
+    'g_ardia_win_shell_frame',
+})
+
+
+class AppHostHookTests(unittest.TestCase):
+    def test_no_app_host_lacks_a_hook_its_web_shell_installs_beyond_the_known_ones(self):
+        assigned = re.compile(r'\b(g_ardia_\w+)\s*=(?!=|\s*nullptr\b)')
+        installer = re.compile(r'^(?:void|bool) (InstallDesktop\w+)\(', re.M)
+        linux = REPO / 'engine/ardiacore-linux/src'
+        windows = REPO / 'scripts/windows/engine/src/ardia/win'
+        platforms = {
+            'linux': ([linux / 'ardia/linux/ac_linux_host.cc'],
+                      [path for path in sorted(linux.rglob('*.cc')) if path.name != 'ac_linux_host.cc'],
+                      ONLY_THE_LINUX_WEB_SHELL_INSTALLS),
+            'windows': (sorted((windows / 'webui').rglob('*.cc')), sorted(windows.glob('*.cc')),
+                        ONLY_THE_WINDOWS_WEB_SHELL_INSTALLS),
+        }
+        for platform, (web_shell, app_host, known) in platforms.items():
+            app = '\n'.join(without_comments(path.read_text()) for path in app_host)
+            installed = set(assigned.findall(app))
+            for path in SOURCE.rglob('*.cc'):
+                source = without_comments(path.read_text())
+                names = installer.findall(source)
+                if not names or any(re.search(rf'\b{name}\(', app) for name in names):
+                    installed |= set(assigned.findall(source))
+            wanted = set()
+            for path in web_shell:
+                wanted |= set(assigned.findall(without_comments(path.read_text())))
+            with self.subTest(platform):
+                self.assertEqual(sorted(wanted - installed), sorted(known))
+
+    @unittest.skipUnless(shutil.which(os.environ.get('CXX', 'c++')), 'no C++ compiler')
+    def test_a_private_link_goes_to_the_app_instead_of_a_window_chromium_makes(self):
+        source = (DESKTOP / 'ac_desktop_private_links.cc').read_text()
+        body = ''.join(line for line in source.splitlines(keepends=True) if not line.startswith('#include'))
+        fixture = r"""
+#include <cassert>
+#include <cstddef>
+#include <functional>
+#include <map>
+#include <string>
+#include <utility>
+#include <variant>
+#include <vector>
+namespace base {
+using ListValue = std::vector<std::string>;
+struct ListStore { std::vector<std::string> items; void Append(const std::string& v) { items.push_back(v); } };
+struct DictValue {
+  std::map<std::string, std::variant<bool, std::string>> values;
+  std::vector<std::string> list;
+  void Set(const char* key, const char* value) { values[key] = std::string(value); }
+  void Set(const char* key, const std::string& value) { values[key] = value; }
+  void Set(const char* key, bool value) { values[key] = value; }
+  template <class L> void Set(const char*, L value) { list = value.items; }
+};
+template <class T> struct RepeatingCallback;
+template <class... A> struct RepeatingCallback<void(A...)> : std::function<void(A...)> {
+  using std::function<void(A...)>::function;
+  void Run(A... a) const { (*this)(std::move(a)...); }
+};
+template <class T> struct NoDestructor { T value; T& operator*() { return value; } };
+}
+struct GURL {
+  std::string value;
+  bool is_valid() const { return value.find(':') != std::string::npos; }
+  bool SchemeIsHTTPOrHTTPS() const { return value.starts_with("http:") || value.starts_with("https:"); }
+  bool SchemeIsFile() const { return value.starts_with("file:"); }
+  const std::string& spec() const { return value; }
+};
+namespace content { struct WebContents { int id; }; }
+bool (*g_ardia_linux_off_the_record_navigation)(content::WebContents* source, const GURL& url) = nullptr;
+namespace ardia::desktop {
+std::vector<std::pair<std::string, base::DictValue>> sent;
+struct DesktopTabObserver {
+  std::string name;
+  const std::string& key() const { return name; }
+  void Send(const char* event, base::DictValue data) { sent.emplace_back(event, std::move(data)); }
+  static DesktopTabObserver* FromWebContents(content::WebContents* contents) {
+    static DesktopTabObserver hosted{"t1"}, released{""};
+    return contents->id == 1 ? &hosted : contents->id == 2 ? &released : nullptr;
+  }
+};
+}
+namespace base { using ListValueStore = ListStore; }
+#define ListValue ListValueStore
+""" + body + r"""
+#undef ListValue
+int main() {
+  using ardia::desktop::sent;
+  std::vector<base::DictValue> bridge;
+  assert(!g_ardia_linux_off_the_record_navigation);
+  ardia::desktop::InstallDesktopPrivateLinks([&](base::DictValue event) { bridge.push_back(std::move(event)); });
+  content::WebContents hosted{1}, released{2}, popup{3};
+  auto& hook = g_ardia_linux_off_the_record_navigation;
+  assert(hook(&hosted, GURL{"https://a.test/"}));
+  assert(sent.size() == 1 && sent[0].first == "openWindow" && bridge.empty());
+  assert(std::get<std::string>(sent[0].second.values["url"]) == "https://a.test/");
+  assert(std::get<std::string>(sent[0].second.values["disposition"]) == "incognito");
+  assert(std::get<bool>(sent[0].second.values["userGesture"]));
+  assert(hook(&popup, GURL{"file:///tmp/a.html"}) && hook(&released, GURL{"http://b.test/"}));
+  assert(sent.size() == 1 && bridge.size() == 2);
+  assert(std::get<std::string>(bridge[0].values["event"]) == "openWindow");
+  assert(std::get<bool>(bridge[0].values["private"]));
+  assert(bridge[0].list == std::vector<std::string>{"file:///tmp/a.html"});
+  assert(!hook(nullptr, GURL{"https://a.test/"}));
+  for (const char* other : {"", "javascript:alert(1)", "chrome://settings/", "chrome-extension://id/page.html"}) {
+    assert(!hook(&hosted, GURL{other}));
+  }
+  assert(!hook(&hosted, GURL{"https://a.test/" + std::string(32 * 1024, 'a')}));
+  assert(sent.size() == 1 && bridge.size() == 2);
+}
+"""
+        compiler = os.environ.get('CXX', 'c++')
+        with tempfile.TemporaryDirectory() as folder:
+            path = pathlib.Path(folder) / 'private_links.cc'
+            path.write_text(fixture)
+            binary = pathlib.Path(folder) / 'private_links'
+            subprocess.run([compiler, '-std=c++20', '-UNDEBUG', str(path), '-o', str(binary)], check=True)
+            subprocess.run([str(binary)], check=True)
 
 
 if __name__ == '__main__':
