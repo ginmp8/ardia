@@ -24,8 +24,9 @@ use crate::mock::{HostCall, MockUiHost};
 use crate::onboarding::flow::Source;
 use crate::onboarding::plugins_step::Phase;
 use crate::onboarding::{OnboardingWindowView, Step};
+use crate::settings::front_window::{shown_auto_hide_tabs, shown_tab_layout};
 use crate::settings::panes::{
-    ShortcutEntry, conflict_names, description, key_hits, shortcut_entries, shown_tab_layout,
+    ShortcutEntry, conflict_names, description, key_hits, shortcut_entries,
 };
 use crate::settings::rows::{self, Pane};
 use crate::settings::{SettingsWindowView, request_pane};
@@ -80,10 +81,7 @@ fn live_folder_parts_survive_another_app_rendering_the_same_folder(cx: &mut Test
             collapsed: true
         }
     )));
-    first
-        .handle
-        .update(cx, |_, window, _| window.remove_window())
-        .expect("close");
+    first.update(cx, |_, window, _| window.remove_window());
     cx.run_until_parked();
     let reopened = Browser::open(cx);
     assert!(reopened.bounds(cx, "live-folder-header").is_none());
@@ -157,7 +155,7 @@ impl<'a, V: gpui::Render + 'static> Win<'a, V> {
     }
 
     fn keys(&mut self, keys: &str) {
-        let k = chord(keys);
+        let k = super::support::chord_on(self.cx.read(crate::platform::current), keys);
         self.cx.simulate_keystrokes(self.handle.into(), &k);
         self.cx.run_until_parked();
     }
@@ -167,7 +165,6 @@ impl<'a, V: gpui::Render + 'static> Win<'a, V> {
         self.cx.run_until_parked();
     }
 
-    #[cfg(target_os = "macos")]
     fn replace_field(&mut self, sel: &'static str, text: &str) {
         self.click(sel);
         self.keys("cmd-a");
@@ -271,7 +268,6 @@ impl<'a> Win<'a, SettingsWindowView> {
         self.dispatch(Action::UpdateProfile { profile, patch });
     }
 
-    #[cfg(target_os = "macos")]
     fn type_profile_name(&mut self, name: &str) {
         self.click("settings-pane:Profiles");
         self.replace_field("profile-name", name);
@@ -326,6 +322,7 @@ fn norwegian() -> ShiftLayer {
 
 fn import_run(id: u64, source: &str, finished: bool) -> ImportProgress {
     let mut p = ImportProgress::new(id, source, vec![ImportStage::new("bookmarks", "Bookmarks")]);
+    p.source_id = source.to_lowercase();
     if finished {
         p.stages[0].state = StageState::Done;
         p.finished = true;
@@ -441,6 +438,83 @@ fn onboarding_pin_suggestions_follow_history_while_visible(cx: &mut TestAppConte
 }
 
 #[gpui::test]
+fn settings_reset_requires_consent_and_clears_keyboard_and_mouse_together(cx: &mut TestAppContext) {
+    let mut s = Win::settings_on(cx, "settings-pane:Shortcuts");
+    s.bind("newTab", "⌘⇧9");
+    s.dispatch(Action::UpdateSettings {
+        patch: ardia_state::settings::SettingsPatch::new().set(
+            "mouseShortcuts",
+            serde_json::json!({"downloads":["mouse:middle"]}),
+        ),
+        from_sync: false,
+    });
+    let before = s.cfg();
+    assert!(!before.shortcuts.is_empty() && !before.mouse_shortcuts.is_empty());
+    s.host.set_confirm_answer(false);
+    s.click("shortcuts-reset-all");
+    assert_eq!(s.cfg().shortcuts, before.shortcuts);
+    assert_eq!(s.cfg().mouse_shortcuts, before.mouse_shortcuts);
+    s.host.set_confirm_answer(true);
+    s.click("shortcuts-reset-all");
+    assert!(s.cfg().shortcuts.is_empty() && s.cfg().mouse_shortcuts.is_empty());
+}
+
+#[gpui::test]
+fn settings_invalid_address_keeps_the_last_valid_page(cx: &mut TestAppContext) {
+    let mut s = Win::settings_on(cx, "settings-pane:Tabs");
+    s.reveal("tabs.newTabUrl");
+    s.replace_field("new-tab-url", "example.org");
+    s.keys("enter");
+    assert_eq!(s.cfg().new_tab_url, "example.org");
+    s.replace_field("new-tab-url", "javascript:alert(1)");
+    s.keys("enter");
+    let row = crate::settings::rows::find("tabs.newTabUrl").unwrap();
+    assert!(
+        s.read(|v| crate::settings::panes::description(v, row))
+            .is_some()
+    );
+    s.click("settings-pane:General");
+    assert_eq!(s.cfg().new_tab_url, "example.org");
+}
+
+#[gpui::test]
+fn settings_shortcuts_detect_mouse_conflicts_regardless_of_modifier_order(cx: &mut TestAppContext) {
+    let mut s = Win::settings_on(cx, "settings-pane:Shortcuts");
+    s.host
+        .store()
+        .dispatch(Action::UpdateSettings {
+            patch: ardia_state::settings::SettingsPatch::new().set(
+                "mouseShortcuts",
+                serde_json::json!({
+                    "downloads":["mouse:middle", "shift", "command"],
+                    "searchTabs":["mouse:middle", "command", "shift"],
+                    "newTab":["mouse:middle", "shift"]
+                }),
+            ),
+            from_sync: false,
+        })
+        .unwrap();
+    s.cx.run_until_parked();
+    let downloads = s.shortcut("downloads").unwrap();
+    let search = s.shortcut("searchTabs").unwrap();
+    assert_eq!(downloads.conflicts, [(search.id, search.title)]);
+    assert_eq!(search.conflicts, [(downloads.id, downloads.title)]);
+    assert!(s.shortcut("newTab").unwrap().conflicts.is_empty());
+    s.update(|view, window, cx| {
+        view.shortcut_filter = crate::settings::panes::ShortcutFilter::Conflicts;
+        view.handle(
+            crate::msg::Msg::command("settings:revealKeys:⌘T"),
+            window,
+            cx,
+        );
+        assert_eq!(
+            view.shortcut_filter,
+            crate::settings::panes::ShortcutFilter::All
+        );
+    });
+}
+
+#[gpui::test]
 fn shortcuts_list_and_conflicts_follow_the_active_keyboard_layout(cx: &mut TestAppContext) {
     let mut s = Win::settings_on(cx, "settings-pane:Shortcuts");
     let listed = |s: &mut Win<'_, SettingsWindowView>, q: &str, id: &str| {
@@ -523,7 +597,9 @@ fn settings_panes_controls_popups_and_history_work_end_to_end(cx: &mut TestAppCo
     s.reveal("appearance.theme");
     s.click("card:appearance.theme:dark");
     assert_eq!(s.cfg().appearance, Appearance::Dark);
-    s.clicks(&["settings-pane:Profiles", "preset:green"]);
+    s.click("settings-pane:Profiles");
+    s.reveal("profiles.themeColor");
+    s.click("preset:green");
     assert_eq!(s.first_profile().color.preset(), ProfileColor::Green);
 
     let mut s = Win::settings(cx);
@@ -595,8 +671,41 @@ fn tab_layout_shows_the_front_window_and_private_window_drives_previews(cx: &mut
         )
     });
     assert_eq!((shown, side_row), (TabLayout::Top, false));
-    assert!(hide_tabs.is_some_and(|t| t.contains("top edge")));
+    assert!(
+        hide_tabs
+            .as_deref()
+            .is_some_and(|text| text.contains("top edge"))
+    );
     assert_eq!(buttons.as_deref(), Some("Hide Tabs in the toolbar."));
+    s.reveal("tabs.buttons");
+    assert!(s.has("check:showSidebarButton"));
+    assert!(!s.has("check:showClearButton"));
+}
+
+#[gpui::test]
+fn auto_hide_tabs_shows_the_front_window_and_sets_every_window(cx: &mut TestAppContext) {
+    let mut s = Win::settings(cx);
+    let front = s.state().main_window_for(None).cloned().expect("main");
+    let other = s.host.open_window(WindowKind::Main, None).expect("other");
+    for default in [false, true] {
+        s.dispatch(Action::SetAutoHideTabs { hides: default });
+        for window in [&front, &other] {
+            let window = window.clone();
+            s.dispatch(Action::FocusWindow {
+                window: window.clone(),
+            });
+            s.dispatch(Action::ToggleSidebar { window });
+            assert_eq!(s.cfg().auto_hide_tabs, default);
+            assert_eq!(s.read(|v| shown_auto_hide_tabs(v.state())), !default);
+            s.reveal("tabs.autoHideTabs");
+            s.click("toggle:autoHideTabs");
+            let state = s.state();
+            assert_eq!(state.settings.auto_hide_tabs, default);
+            for window in [&front, &other] {
+                assert_eq!(state.auto_hides_tabs(window.as_str()), default);
+            }
+        }
+    }
 }
 
 #[gpui::test]
@@ -644,6 +753,68 @@ fn settings_popups_pick_values_and_use_native_menus_when_available(cx: &mut Test
 }
 
 #[gpui::test]
+fn compact_new_tab_is_configurable_entirely_from_appearance(cx: &mut TestAppContext) {
+    let mut settings = Win::settings_on(cx, "settings-pane:Appearance");
+    settings.reveal("appearance.newTabOpens");
+    assert!(
+        settings
+            .bounds("card:appearance.newTabCommandBar:compact")
+            .is_none()
+    );
+    assert!(settings.bounds("toggle:commandBarShowPinned").is_none());
+    settings.host.set_menu_pick(Some(Some("commandBar".into())));
+    settings.click("popup:appearance.newTabOpens");
+    assert_eq!(
+        settings.cfg().new_tab_opens(),
+        ardia_state::settings::NewTabOpens::CommandBar
+    );
+    assert!(
+        settings
+            .bounds("card:appearance.newTabCommandBar:compact")
+            .is_some()
+    );
+    assert!(settings.bounds("toggle:commandBarShowPinned").is_none());
+    settings.reveal("appearance.newTabCommandBar");
+    let compact_picture = settings
+        .bounds("card:appearance.newTabCommandBar:compact:picture")
+        .expect("Compact picture");
+    let expanded_picture = settings
+        .bounds("card:appearance.newTabCommandBar:expanded:picture")
+        .expect("Expanded picture");
+    let compact_panel = settings
+        .bounds("compact-preview-panel")
+        .expect("Compact illustration");
+    assert_eq!(compact_picture.size.height, expanded_picture.size.height);
+    assert!((compact_panel.center().x - compact_picture.center().x).abs() <= px(0.5));
+    assert!((compact_panel.center().y - compact_picture.center().y).abs() <= px(0.5));
+    settings.click("card:appearance.newTabCommandBar:compact");
+    assert_eq!(
+        settings.cfg().new_tab_command_bar,
+        ardia_state::settings::NewTabCommandBar::Compact,
+    );
+    assert!(settings.bounds("toggle:commandBarShowPinned").is_some());
+    settings.reveal("appearance.commandBarShowPinned");
+    settings.click("toggle:commandBarShowPinned");
+    assert_eq!(settings.cfg().command_bar_show_pinned, Some(true));
+    settings.click("toggle:commandBarShowPinned");
+    assert_eq!(settings.cfg().command_bar_show_pinned, Some(false));
+
+    settings.click("card:appearance.newTabCommandBar:expanded");
+    assert_eq!(settings.cfg().command_bar_show_pinned, None);
+    assert!(settings.cfg().command_bar_shows_pinned());
+    assert!(settings.bounds("toggle:commandBarShowPinned").is_none());
+    settings.click("card:appearance.newTabCommandBar:compact");
+    settings.host.set_menu_pick(Some(Some("page".into())));
+    settings.click("popup:appearance.newTabOpens");
+    assert!(
+        settings
+            .bounds("card:appearance.newTabCommandBar:compact")
+            .is_none()
+    );
+    assert!(settings.bounds("toggle:commandBarShowPinned").is_none());
+}
+
+#[gpui::test]
 fn sidebar_text_size_slider_keys_and_menu_resize_the_sidebar_live(cx: &mut TestAppContext) {
     use ardia_theme::SidebarTextSize;
     use ardia_theme::layout::sidebar;
@@ -667,8 +838,11 @@ fn sidebar_text_size_slider_keys_and_menu_resize_the_sidebar_live(cx: &mut TestA
 
     let ring_on_slider = |s: &mut Win<'_, SettingsWindowView>| {
         let slider = s.bounds("slider:sidebarTextSize").expect("slider");
-        s.bounds("focus-ring")
-            .is_some_and(|ring| (ring.center().y - slider.center().y).abs() < px(2.))
+        s.bounds("focus-ring").is_some_and(|ring| {
+            (ring.center().y - slider.center().y).abs() < px(2.)
+                && ring.left() <= slider.center().x
+                && slider.center().x <= ring.right()
+        })
     };
     let mut tabs = 0;
     while !ring_on_slider(&mut s) {
@@ -817,11 +991,17 @@ fn linux_settings_choose_native_buttons_traffic_lights_or_none(cx: &mut TestAppC
 }
 
 #[gpui::test]
-#[cfg(target_os = "macos")]
 fn the_custom_clean_up_sheet_checks_and_saves_its_time(cx: &mut TestAppContext) {
     let mut s = Win::settings(cx);
     s.update(|v, w, cx| v.open_clean_up_sheet(w, cx));
     s.cx.run_until_parked();
+    assert_eq!(
+        s.bounds("clean-up-amount")
+            .expect("amount field")
+            .size
+            .height,
+        s.bounds("clean-up-save").expect("save button").size.height
+    );
     s.replace_field("clean-up-amount", "0");
     let typed = s.read_cx(|v, cx| (v.sheet_amount.read(cx).text().to_owned(), v.clean_up_sheet));
     assert_eq!(typed, ("0".to_owned(), Some(("days", false))));
@@ -836,7 +1016,6 @@ fn the_custom_clean_up_sheet_checks_and_saves_its_time(cx: &mut TestAppContext) 
 }
 
 #[gpui::test]
-#[cfg(target_os = "macos")]
 fn the_profile_name_field_saves_on_enter_blur_close_and_trims_padding(cx: &mut TestAppContext) {
     let mut s = Win::settings_on(cx, "settings-pane:Profiles");
     assert_eq!(s.profile_field(), s.first_profile().name);
@@ -881,7 +1060,13 @@ fn settings_profile_contrast_and_download_policy_behave_correctly(cx: &mut TestA
     let mut s = Win::settings(cx);
     assert!(!s.read(|v| v.look.high_contrast));
     for enabled in [true, false] {
-        s.app_update(|cx| crate::look::set_system_increase_contrast(enabled, cx));
+        s.app_update(|cx| {
+            crate::look::DisplayOptions {
+                increase_contrast: enabled,
+                reduce_transparency: false,
+            }
+            .apply(cx)
+        });
         assert_eq!(s.read(|v| v.look.high_contrast), enabled);
     }
 
@@ -909,7 +1094,14 @@ fn settings_profile_contrast_and_download_policy_behave_correctly(cx: &mut TestA
 fn shortcut_recorder_captures_keyboard_mouse_and_ignores_other_windows(cx: &mut TestAppContext) {
     fn record_new_tab(cx: &mut TestAppContext) -> Win<'_, SettingsWindowView> {
         let mut s = Win::settings_on(cx, "settings-pane:Shortcuts");
+        s.click("shortcuts-search");
+        s.typed("new tab");
         s.click("shortcut:newTab");
+        assert_eq!(
+            s.read(|v| v.recording().map(ToString::to_string))
+                .as_deref(),
+            Some("newTab")
+        );
         s
     }
     let rec = |s: &Win<'_, SettingsWindowView>| s.read(|v| v.recording().map(ToString::to_string));
@@ -976,6 +1168,53 @@ fn settings_slash_focuses_search_once_and_leaves_typing_alone(cx: &mut TestAppCo
 }
 
 #[gpui::test]
+fn tab_out_of_a_settings_text_field_counts_as_one_move(cx: &mut TestAppContext) {
+    let sharing = super::usage_sharing::sharing_on("settings-tab-moves");
+    let mut s = Win::settings(cx);
+    s.keys("/");
+    assert!(s.update(|v, window, cx| v.search.read(cx).is_focused(window)));
+    let _ = sharing.taken();
+
+    s.keys("tab");
+    assert!(!s.update(|v, window, cx| v.search.read(cx).is_focused(window)));
+    assert_eq!(sharing.take_one("settings_tab_moves"), 1);
+
+    s.keys("shift-tab");
+    assert!(s.update(|v, window, cx| v.search.read(cx).is_focused(window)));
+    assert_eq!(sharing.take_one("settings_tab_moves"), 1);
+}
+
+#[gpui::test]
+fn tab_stays_in_the_shortcut_search_while_a_shortcut_is_recorded(cx: &mut TestAppContext) {
+    let sharing = super::usage_sharing::sharing_on("settings-tab-recording");
+    let mut s = Win::settings_on(cx, "settings-pane:Shortcuts");
+    s.click("shortcuts-search");
+    s.typed("new tab");
+    s.click("shortcut:newTab");
+    s.click("shortcuts-search");
+    assert!(s.read(|v| v.recording().is_some()));
+    assert!(s.update(|v, window, cx| v.shortcut_search.read(cx).is_focused(window)));
+    let _ = sharing.taken();
+
+    for keys in ["tab", "shift-tab"] {
+        s.keys(keys);
+        assert!(s.update(|v, window, cx| v.shortcut_search.read(cx).is_focused(window)));
+        assert!(s.read(|v| v.recording().is_some()));
+        assert_eq!(
+            s.update(|v, _, cx| v.shortcut_search_text(cx).to_owned()),
+            "new tab"
+        );
+    }
+    assert_eq!(sharing.take_one("settings_tab_moves"), 0);
+
+    s.keys("escape");
+    assert!(s.read(|v| v.recording().is_none()));
+    s.keys("tab");
+    assert!(!s.update(|v, window, cx| v.shortcut_search.read(cx).is_focused(window)));
+    assert_eq!(sharing.take_one("settings_tab_moves"), 1);
+}
+
+#[gpui::test]
 fn settings_slash_follows_the_character_on_the_active_layout(cx: &mut TestAppContext) {
     let mut s = Win::settings(cx);
     s.keys("/->é");
@@ -1007,7 +1246,7 @@ fn settings_slash_follows_the_character_on_the_active_layout(cx: &mut TestAppCon
 fn settings_slash_hint_only_offers_an_available_shortcut(cx: &mut TestAppContext) {
     let mut s = Win::settings(cx);
     let hint = s.bounds("settings-search-hint").expect("slash hint");
-    assert_eq!(hint.size, gpui::size(px(16.), px(16.)));
+    assert_eq!(hint.size, gpui::size(px(20.), px(20.)));
     for keys in [
         "cmd-/", "ctrl-/", "super-/", "alt-/", "shift-/", "?", "fn-/",
     ] {
@@ -1066,13 +1305,22 @@ fn settings_slash_hint_tracks_interface_style_and_focus(cx: &mut TestAppContext)
     VisualTestContext::from_window(s.handle.into(), s.cx).composite_mac_glass(true);
     crate::look::note_liquid_glass_available(true);
     let hint = s.bounds("settings-search-hint").expect("slash hint");
+    let field = s.bounds("settings-search").unwrap();
     let has_glass = |s: &mut Win<SettingsWindowView>| {
+        assert_eq!(s.bounds("settings-search"), Some(field));
         s.update(|_, window, _| {
-            window
-                .rendered_scene()
-                .liquid_glass_regions
+            let scene = window.rendered_scene();
+            let center = hint.scale(window.scale_factor()).center();
+            assert!(
+                !scene
+                    .liquid_glass_regions
+                    .iter()
+                    .any(|region| region.bounds.contains(&center))
+            );
+            scene
+                .groups
                 .iter()
-                .any(|region| region.bounds == hint.inset(px(1.)).scale(window.scale_factor()))
+                .any(|group| group.surface.is_some() && group.bounds.contains(&center))
         })
     };
     for style in ["classic", "glass", "classic"] {
@@ -1081,12 +1329,16 @@ fn settings_slash_hint_tracks_interface_style_and_focus(cx: &mut TestAppContext)
             from_sync: false,
         });
         assert_eq!(s.bounds("settings-search-hint"), Some(hint));
-        assert_eq!(has_glass(&mut s), style == "glass");
+        assert_eq!(
+            has_glass(&mut s),
+            style == "glass",
+            "the Settings nav search field wears glass only in the glass style, as in macOS System Settings ({style})"
+        );
         if style == "glass" {
             s.keys("/");
-            assert!(!has_glass(&mut s));
+            assert!(!s.has("settings-search-hint"));
             s.keys("escape");
-            assert!(has_glass(&mut s));
+            assert_eq!(s.bounds("settings-search-hint"), Some(hint));
         }
     }
 }
@@ -1107,6 +1359,10 @@ fn settings_slash_keeps_focus_inside_a_sheet(cx: &mut TestAppContext) {
 fn settings_slash_leaves_both_shortcut_capture_modes_in_charge(cx: &mut TestAppContext) {
     for selector in ["shortcut:newTab", "shortcuts-key-search"] {
         let mut s = Win::settings_on(cx, "settings-pane:Shortcuts");
+        if selector == "shortcut:newTab" {
+            s.click("shortcuts-search");
+            s.typed("new tab");
+        }
         s.click(selector);
         assert!(!s.has("settings-search-hint"));
         s.keys("/");
@@ -1115,6 +1371,58 @@ fn settings_slash_leaves_both_shortcut_capture_modes_in_charge(cx: &mut TestAppC
         s.keys("escape");
         assert!(s.has("settings-search-hint"));
     }
+}
+
+#[gpui::test]
+fn settings_sidebar_empty_space_drags_and_double_clicks_like_the_titlebar(cx: &mut TestAppContext) {
+    let sharing = super::usage_sharing::sharing_on("settings-sidebar-drag");
+    let mut s = Win::settings(cx);
+    let search = s.bounds("settings-search").unwrap();
+    let toolbar = s.bounds("settings-toolbar").unwrap();
+    let last = s.bounds("settings-pane:Advanced").unwrap();
+    let mut visual = VisualTestContext::from_window(s.handle.into(), s.cx);
+    let button = MouseButton::Left;
+    let modifiers = Modifiers::none();
+    for at in [
+        point(search.right(), (toolbar.top() + search.top()) / 2.),
+        point(last.center().x, last.bottom() + px(24.)),
+    ] {
+        let end = at + point(px(30.), px(10.));
+        visual.simulate_mouse_down(at, button, modifiers);
+        visual.simulate_mouse_move(end, button, modifiers);
+        visual.simulate_mouse_up(end, button, modifiers);
+        assert_eq!(sharing.take_one("window_drags_native"), 1, "{at:?}");
+
+        let before = visual.titlebar_double_clicks();
+        visual.simulate_click(at, modifiers);
+        visual.simulate_event(MouseDownEvent {
+            position: at,
+            button,
+            modifiers,
+            click_count: 2,
+            first_mouse: false,
+        });
+        visual.simulate_mouse_up(at, button, modifiers);
+        assert_eq!(visual.titlebar_double_clicks(), before + 1, "{at:?}");
+        assert_eq!(sharing.take_one("window_drags_native"), 1, "{at:?}");
+    }
+}
+
+#[gpui::test]
+fn settings_sidebar_controls_take_clicks_without_dragging_the_window(cx: &mut TestAppContext) {
+    let sharing = super::usage_sharing::sharing_on("settings-sidebar-controls");
+    let mut s = Win::settings(cx);
+    s.click("settings-pane:Profiles");
+    assert_eq!(s.pane(), Pane::Profiles);
+    s.click("settings-search");
+    assert!(s.update(|v, window, cx| v.search.read(cx).is_focused(window)));
+    s.typed("borderless");
+    s.click("settings-result:appearance.pageFrame");
+    assert_eq!(s.pane(), Pane::Appearance);
+    s.replace_field("settings-search", "⌘T");
+    s.click("settings-keys:newTab");
+    assert_eq!(s.pane(), Pane::Shortcuts);
+    assert_eq!(sharing.take_one("window_drags_native"), 0);
 }
 
 #[gpui::test]
@@ -1165,6 +1473,14 @@ fn settings_search_finds_commands_and_counts_usage(cx: &mut TestAppContext) {
 #[cfg(target_os = "macos")]
 fn mac_settings_search_filters_shortcuts_lists_app_menu_and_reveals_rows(cx: &mut TestAppContext) {
     let mut s = Win::settings_on(cx, "settings-pane:Shortcuts");
+    s.click("settings-search");
+    assert!(s.update(|v, window, cx| v.search.read(cx).is_focused(window)));
+    s.click("shortcuts-key-search");
+    assert!(s.read(|v| v.key_searching));
+    assert!(!s.update(|v, window, cx| v.search.read(cx).is_focused(window)));
+    s.keys("alt-l");
+    assert!(s.read(|v| !v.key_searching && v.shortcut_query == "⌥L"));
+    assert!(s.update(|v, _, cx| v.search_text(cx).is_empty()));
     s.click("shortcuts-key-search");
     assert!(s.read(|v| v.key_searching));
     s.keys("cmd-t");
@@ -1201,6 +1517,64 @@ fn mac_settings_search_filters_shortcuts_lists_app_menu_and_reveals_rows(cx: &mu
     s.keys("cmd-f");
     s.typed("zzzz");
     assert!(s.has("settings-no-results"));
+}
+
+#[gpui::test]
+fn settings_no_results_wraps_inside_the_search_column(cx: &mut TestAppContext) {
+    let mut s = Win::settings_search(cx, "zzqxv");
+    let column = s.bounds("settings-no-results").expect("no results shown");
+    for part in ["empty-state-title", "empty-state-subtitle"] {
+        let drawn = s.bounds(part).expect(part);
+        assert!(
+            drawn.left() >= column.left() && drawn.right() <= column.right(),
+            "{part} {drawn:?} stays inside the search column {column:?}"
+        );
+    }
+}
+
+#[gpui::test]
+fn little_ardia_offers_keep_window_on_top_where_the_desktop_supports_it(cx: &mut TestAppContext) {
+    let (mut w, little) = open_little(cx, |_| {});
+    let offered = crate::window::offers_keep_on_top_button_on(Platform::current(), false);
+    assert_eq!(w.has("little-keep-on-top"), offered);
+    if !offered {
+        return;
+    }
+    let copy = w.bounds("little-copy").expect("Copy Link");
+    let pin = w.bounds("little-keep-on-top").expect("Keep Window on Top");
+    assert!(pin.origin.x < copy.origin.x);
+    w.click("little-keep-on-top");
+    assert!(w.has_call(&HostCall::AppCommand {
+        window: little,
+        command: "toggleKeepOnTop".into(),
+    }));
+}
+
+#[test]
+fn keep_window_on_top_shows_whether_little_ardia_is_pinned() {
+    use crate::little_ardia::KeepOnTopButton;
+    assert_eq!(KeepOnTopButton::shown(false, true), KeepOnTopButton::Hidden);
+    assert_eq!(
+        KeepOnTopButton::shown(false, false),
+        KeepOnTopButton::Hidden
+    );
+    assert_eq!(KeepOnTopButton::shown(true, true), KeepOnTopButton::Pinned);
+    assert_eq!(
+        KeepOnTopButton::shown(true, false),
+        KeepOnTopButton::Unpinned
+    );
+    assert_eq!(KeepOnTopButton::default(), KeepOnTopButton::Hidden);
+    let pinned = crate::little_ardia::keep_on_top_button(true);
+    let loose = crate::little_ardia::keep_on_top_button(false);
+    assert_eq!(pinned.glyph, crate::primitives::icons::Icon::PinFill);
+    assert_eq!(loose.glyph, crate::primitives::icons::Icon::Pin);
+    assert_eq!(pinned.tooltip.as_ref(), "Stop Keeping Window on Top");
+    assert_eq!(loose.tooltip.as_ref(), "Keep Window on Top");
+    assert_eq!(pinned.msg, loose.msg);
+    assert_eq!(
+        pinned.msg,
+        crate::msg::Msg::Command(crate::little_ardia::KEEP_ON_TOP_COMMAND.into())
+    );
 }
 
 #[gpui::test]
@@ -1616,7 +1990,9 @@ fn onboarding_setup_code_keeps_the_primary_action_in_place(cx: &mut TestAppConte
 }
 
 #[gpui::test]
-fn onboarding_card_glass_follows_the_inside_of_the_border(cx: &mut TestAppContext) {
+fn onboarding_choices_become_native_glass_surfaces_with_stable_bounds_when_glass_is_enabled(
+    cx: &mut TestAppContext,
+) {
     use super::support::MacGlass;
 
     let _clock = SteppedClock::start();
@@ -1641,16 +2017,22 @@ fn onboarding_card_glass_follows_the_inside_of_the_border(cx: &mut TestAppContex
         o.update(|_, window, _| {
             let scale = window.scale_factor();
             let inside = card.inset(px(1.)).scale(scale);
-            let glass = window
-                .rendered_scene()
-                .liquid_glass_regions
-                .iter()
-                .find(|region| region.bounds == inside)
-                .expect("glass inset by the card border");
-            assert_eq!(
-                glass.corner_radius,
-                px(ardia_theme::tokens::radius::panel() - 1.).scale(scale)
+            let scene = window.rendered_scene();
+            assert!(
+                !scene
+                    .liquid_glass_regions
+                    .iter()
+                    .any(|region| region.bounds.intersects(&inside))
             );
+            let face = card.scale(scale);
+            let close = |a: gpui::ScaledPixels, b: gpui::ScaledPixels| (a.0 - b.0).abs() <= 1.;
+            assert!(scene.groups.iter().any(|group| {
+                group.surface.is_some()
+                    && close(group.bounds.origin.x, face.origin.x)
+                    && close(group.bounds.origin.y, face.origin.y)
+                    && close(group.bounds.size.width, face.size.width)
+                    && close(group.bounds.size.height, face.size.height)
+            }));
         });
     }
 }
@@ -1664,7 +2046,7 @@ fn onboarding_setup_thumb_slides_inside_the_track_and_respects_reduced_motion(
     o.update(|_, _, cx| cx.set_reduce_motion(false));
     o.settle();
     let track = o.bounds("onboarding-setup-mode").unwrap();
-    let quick = o.bounds("onboarding-setup-thumb").unwrap();
+    let quick = o.bounds("onboarding-setup-mode:thumb").unwrap();
     assert!(quick.left() > track.left() && quick.top() > track.top());
     assert_eq!(quick.right(), track.center().x);
     o.click_at(point(
@@ -1673,16 +2055,16 @@ fn onboarding_setup_thumb_slides_inside_the_track_and_respects_reduced_motion(
     ));
     motion_clock::advance(Duration::from_millis(48));
     o.update(|_, w, _| w.refresh());
-    let moving = o.bounds("onboarding-setup-thumb").unwrap();
+    let moving = o.bounds("onboarding-setup-mode:thumb").unwrap();
     assert!(moving.left() > quick.left() && moving.left() < quick.right());
     o.settle();
-    let custom = o.bounds("onboarding-setup-thumb").unwrap();
+    let custom = o.bounds("onboarding-setup-mode:thumb").unwrap();
     assert_eq!(quick.size, custom.size);
     assert_eq!(custom.left(), track.center().x);
     assert_eq!(track.right() - custom.right(), quick.left() - track.left());
     o.update(|_, _, cx| cx.set_reduce_motion(true));
     o.click_at(quick.center());
-    assert_eq!(o.bounds("onboarding-setup-thumb"), Some(quick));
+    assert_eq!(o.bounds("onboarding-setup-mode:thumb"), Some(quick));
 }
 
 #[gpui::test]
@@ -1806,7 +2188,7 @@ fn onboarding_switching_browsers_replaces_the_previous_live_layout(cx: &mut Test
             assert_eq!(preview.tab_layout, journal.tab_layout);
             assert_eq!(preview.address_bar, journal.address_bar);
             assert_eq!(v.step(), Step::Layout);
-            assert_eq!(context.window_layout, Some(layout));
+            assert_eq!(context.setting("tabLayout"), serde_json::json!(layout));
             for key in ["tabLayout", "addressBar", "commandBarPlacement"] {
                 assert_eq!(v.flow.resolve(key, &context), source.preset()[key]);
             }
@@ -1814,6 +2196,114 @@ fn onboarding_switching_browsers_replaces_the_previous_live_layout(cx: &mut Test
             assert_eq!(v.step(), Step::Source);
         }
     });
+}
+
+#[gpui::test]
+fn onboarding_shows_the_engine_in_use_when_the_saved_one_is_another_profiles(
+    cx: &mut TestAppContext,
+) {
+    use crate::onboarding::flow::QuestionId;
+    use ardia_state::settings::SettingsPatch;
+    use serde_json::json;
+
+    let mut o = Win::onboarding(cx, |host| {
+        host.dispatch(Action::CreateProfile {
+            name: "Work".into(),
+            color: None,
+            icon: None,
+        });
+        let work = host.store().snapshot().profile_order[1].clone();
+        for patch in [
+            SettingsPatch::new().set("searchEngine", json!("duckduckgo")),
+            SettingsPatch::new().set(
+                "extensionSearchEngines",
+                json!([{
+                    "profile": work.as_str(), "extensionId": "aaa", "extensionName": "Finder",
+                    "name": "Finder", "keyword": "find", "url": "https://find.example/?q=%s",
+                    "isDefault": false,
+                }]),
+            ),
+            SettingsPatch::new().set("searchEngine", json!("extension:aaa")),
+        ] {
+            host.dispatch(Action::UpdateSettings {
+                patch,
+                from_sync: false,
+            });
+        }
+    });
+    o.update(|v, w, cx| {
+        v.flow.mode = crate::onboarding::flow::SetupMode::Custom;
+        v.flow.go_to(Step::SearchPrivacy, 0);
+        let context = v.context();
+        assert_eq!(v.flow.current(&context), Some(QuestionId::Engine));
+        assert_eq!(v.chosen_engine(&context).id, "duckduckgo");
+
+        v.forward(w, cx);
+        let picked = v.flow.picked.iter().find(|(q, _)| *q == QuestionId::Engine);
+        assert_eq!(
+            picked.map(|(_, lines)| lines.clone()),
+            Some(vec!["Search with DuckDuckGo".to_owned()])
+        );
+    });
+    assert_eq!(o.state().settings.search_engine, "extension:aaa");
+}
+
+#[gpui::test]
+fn onboarding_shows_the_extension_that_controls_search_in_its_windows_profile(
+    cx: &mut TestAppContext,
+) {
+    use ardia_state::settings::SettingsPatch;
+    use serde_json::json;
+
+    let mut o = Win::onboarding(cx, |host| {
+        host.dispatch(Action::CreateProfile {
+            name: "Work".into(),
+            color: None,
+            icon: None,
+        });
+        let profiles = host.store().snapshot().profile_order.clone();
+        for profile in profiles.iter() {
+            host.dispatch(Action::OpenWindow {
+                kind: WindowKind::Main,
+                profile: Some(profile.clone()),
+                url: None,
+                frame: None,
+            });
+        }
+        host.dispatch(Action::UpdateSettings {
+            patch: SettingsPatch::new().set(
+                "extensionSearchEngines",
+                json!([{
+                    "profile": profiles[1].as_str(), "extensionId": "aaa",
+                    "extensionName": "Finder", "name": "Finder", "keyword": "find",
+                    "url": "https://find.example/?q=%s", "isDefault": true,
+                }]),
+            ),
+            from_sync: false,
+        });
+    });
+    let state = o.state();
+
+    for (profile, engine) in state.profile_order.iter().zip(["google", "extension:aaa"]) {
+        let target = state
+            .windows
+            .values()
+            .find(|w| w.kind == WindowKind::Main && w.profile_id == *profile)
+            .map(|w| w.id.clone());
+        assert!(target.is_some());
+
+        o.update(|v, _, cx| {
+            v.flow.mode = crate::onboarding::flow::SetupMode::Custom;
+            v.flow.go_to(Step::SearchPrivacy, 0);
+            v.target = target;
+            assert_eq!(v.chosen_engine(&v.context()).id, engine);
+            cx.notify();
+        });
+        assert_eq!(o.has("onboarding-engine-google"), engine == "google");
+        assert_eq!(o.has("onboarding-engine-extension:aaa"), engine != "google");
+    }
+    o.click("onboarding-engine-extension:aaa");
+    o.update(|v, _, _| assert!(!v.flow.draft.contains_key("searchEngine")));
 }
 
 #[gpui::test]
@@ -1965,8 +2455,15 @@ fn onboarding_imports_watch_only_their_own_run_and_keep_completed_results(cx: &m
         o
     }
 
+    let safari = crate::onboarding::source::SourceTile {
+        source: Source::Safari,
+        name: "Safari".to_owned(),
+        found: true,
+        app: None,
+        import_id: None,
+    };
     let mut o = start_safari(cx);
-    let init = o.read(|v| (v.importing, v.this_import().is_some()));
+    let init = o.read(|v| (v.importing, v.import_from(&safari).is_some()));
     assert_eq!(init, (Some(Source::Safari), false));
     let pref =
         o.cx.update(|cx| cx.try_global::<PreferredSource>().cloned());
@@ -1981,11 +2478,12 @@ fn onboarding_imports_watch_only_their_own_run_and_keep_completed_results(cx: &m
     let o = start_safari(cx);
     let ok = Some(import_run(8, "Safari", true));
     o.host.set_import_progress(ok);
-    assert_eq!(o.read(|v| v.this_import().map(|p| p.run)), Some(8));
+    assert_eq!(o.read(|v| v.import_from(&safari).map(|p| p.run)), Some(8));
+    o.cx.run_until_parked();
     let other = Some(import_run(9, "Arc", false));
     o.host.set_import_progress(other);
     let shown = o.read(|v| {
-        v.this_import()
+        v.import_from(&safari)
             .map(|p| (p.run, p.source.clone(), p.succeeded()))
     });
     assert_eq!(shown, Some((8, "Safari".to_owned(), true)));
@@ -1996,12 +2494,10 @@ fn opened_kind<V: 'static>(w: &mut Win<'_, V>) -> gpui::WindowKind {
 }
 
 #[gpui::test]
-fn settings_import_and_little_ardia_float_over_the_browser_on_linux(cx: &mut TestAppContext) {
-    let floating = if cfg!(target_os = "linux") {
-        gpui::WindowKind::Floating
-    } else {
-        gpui::WindowKind::Normal
-    };
+fn settings_import_and_alerts_float_over_the_browser_on_linux_while_little_ardia_stays_regular(
+    cx: &mut TestAppContext,
+) {
+    let floating = crate::window::floating_kind_on(cx.read(crate::platform::current));
     {
         let mut settings = Win::settings(cx);
         assert_eq!(opened_kind(&mut settings), floating, "Settings");
@@ -2016,7 +2512,11 @@ fn settings_import_and_little_ardia_float_over_the_browser_on_linux(cx: &mut Tes
     }
     {
         let (mut little, _) = open_little(cx, |_| {});
-        assert_eq!(opened_kind(&mut little), floating, "Little Ardia");
+        assert_eq!(
+            opened_kind(&mut little),
+            gpui::WindowKind::Normal,
+            "Little Ardia is a regular window that Keep Window on Top pins, not a dialog of the browser window"
+        );
     }
     {
         let mut onboarding = Win::onboarding(cx, |_| {});
@@ -2028,4 +2528,149 @@ fn settings_import_and_little_ardia_float_over_the_browser_on_linux(cx: &mut Tes
     }
     let alert = crate::alert::window_options(gpui::Bounds::default());
     assert_eq!(alert.kind, floating, "an alert");
+}
+
+#[gpui::test]
+fn every_settings_slider_track_is_the_same_width(cx: &mut TestAppContext) {
+    let mut s = Win::settings_on(cx, "settings-pane:Appearance");
+    s.reveal("appearance.pageFrame");
+    let frame = s.bounds("slider:pageFrame").expect("page frame slider");
+    let value_and_gap = 36. + crate::primitives::tokens::space::M;
+    let frame_track = frame.size.width - px(value_and_gap);
+    s.reveal("appearance.sidebarTextSize");
+    let text_size = s
+        .bounds("slider:sidebarTextSize")
+        .expect("text size slider");
+    assert_eq!(text_size.size.width, frame_track);
+}
+
+#[gpui::test]
+fn rounded_corners_appears_right_below_the_frame_slider_once_the_frame_is_zero(
+    cx: &mut TestAppContext,
+) {
+    let mut s = Win::settings_on(cx, "settings-pane:Appearance");
+    s.reveal("appearance.pageFrame");
+    assert!(!s.has("setting:appearance.roundedCorners"));
+    let slider = s.bounds("slider:pageFrame").expect("page frame slider");
+    s.click_at(point(slider.left() + px(8.), slider.center().y));
+    assert!(s.cfg().frameless() && !s.cfg().rounded_corners);
+    s.reveal("appearance.roundedCorners");
+    let [frame, rounded, corners] = [
+        "setting:appearance.pageFrame",
+        "setting:appearance.roundedCorners",
+        "setting:appearance.tabCornerRadius",
+    ]
+    .map(|row| s.bounds(row).unwrap_or_else(|| panic!("{row}")));
+    assert!(frame.bottom() <= rounded.top() && rounded.bottom() <= corners.top());
+    s.click("toggle:roundedCorners");
+    assert!(s.cfg().rounded_corners);
+    s.reveal("appearance.pageFrame");
+    let slider = s.bounds("slider:pageFrame").expect("page frame slider");
+    s.click_at(slider.center());
+    assert!(!s.cfg().frameless() && !s.has("setting:appearance.roundedCorners"));
+}
+
+fn onboarding_texture_menu(cx: &mut TestAppContext) -> Win<'_, OnboardingWindowView> {
+    let mut o = Win::onboarding(cx, |_| {});
+    o.update(|v, _, cx| {
+        v.flow.mode = crate::onboarding::flow::SetupMode::Custom;
+        v.flow.go_to(Step::Layout, 1);
+        cx.notify();
+    });
+    o.settle();
+    super::settings_profiles::open_color_controls(&mut VisualTestContext::from_window(
+        o.handle.into(),
+        o.cx,
+    ));
+    o.click("theme-finish");
+    o
+}
+
+#[gpui::test]
+fn fitted_popup_onboarding_texture(cx: &mut TestAppContext) {
+    let _clock = SteppedClock::start();
+    let mut o = onboarding_texture_menu(cx);
+    o.click("onboarding-theme-texture");
+    o.click("menu-item:sand");
+    assert_eq!(
+        o.state()
+            .profile(default_profile(&o.host).as_str())
+            .unwrap()
+            .theme
+            .as_ref()
+            .unwrap()
+            .look
+            .texture,
+        ardia_theme::ThemeTexture::Sand
+    );
+}
+
+#[gpui::test]
+fn onboarding_texture_pick_uses_the_live_theme(cx: &mut TestAppContext) {
+    let _clock = SteppedClock::start();
+    let mut o = onboarding_texture_menu(cx);
+    o.host.hold_menus();
+    o.click("onboarding-theme-texture");
+    let profile = o.read(OnboardingWindowView::profile);
+    let mut changed = crate::theme_editor::preset_starting_theme(ProfileColor::Green.spec().swatch);
+    changed.look.grain = 0.85;
+    o.dispatch(Action::UpdateProfile {
+        profile: profile.clone(),
+        patch: ProfilePatch {
+            theme: Some(Some(Arc::new(changed.clone()))),
+            ..Default::default()
+        },
+    });
+    assert!(o.host.resolve_menu(Some("denim".into())));
+    o.cx.run_until_parked();
+    changed.look.texture = ardia_theme::ThemeTexture::Denim;
+    assert_eq!(
+        o.state()
+            .profile(profile.as_str())
+            .unwrap()
+            .theme
+            .as_deref(),
+        Some(&changed)
+    );
+}
+
+#[gpui::test]
+fn fitted_popup_arc_space_names_are_verbatim(cx: &mut TestAppContext) {
+    crate::i18n::with_locale(crate::i18n::active(), || {
+        let mut s = Win::settings_on(cx, "settings-pane:Profiles");
+        s.host.set_arc_themes(vec![crate::host::ArcThemeChoice {
+            id: "space".into(),
+            title: "Settings".into(),
+            swatch: ProfileColor::Green.spec().swatch.to_u32() >> 8,
+            theme: crate::theme_editor::preset_starting_theme(ProfileColor::Green.spec().swatch),
+        }]);
+        s.dispatch(Action::UpdateSettings {
+            patch: ardia_state::settings::SettingsPatch::new().set("language", "zh-Hans"),
+            from_sync: false,
+        });
+        s.update(|_, w, _| w.activate_a11y_for_tests());
+        s.reveal("profiles.themeColor");
+        super::settings_profiles::open_color_controls(&mut VisualTestContext::from_window(
+            s.handle.into(),
+            s.cx,
+        ));
+        s.click("theme-profile");
+        s.click("theme-import-arc");
+        assert!(s.has("menu-item:space"));
+        let menu_label = |s: &mut Win<'_, SettingsWindowView>| {
+            let tree = s.update(|_, w, _| w.a11y_tree_for_tests().unwrap());
+            tree.nodes
+                .iter()
+                .find(|(_, node)| node.role() == gpui::accesskit::Role::MenuItem)
+                .and_then(|(_, node)| node.label())
+                .unwrap()
+                .to_owned()
+        };
+        assert_eq!(crate::i18n::t("Settings"), "设置");
+        assert_eq!(menu_label(&mut s), "Settings");
+        s.keys("escape");
+        s.host.set_arc_themes(Vec::new());
+        s.click("theme-import-arc");
+        assert_eq!(menu_label(&mut s), "未找到带有主题的 Arc 空间");
+    });
 }

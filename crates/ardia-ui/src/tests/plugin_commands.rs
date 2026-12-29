@@ -2,11 +2,14 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use ardia_state::omnibox::suggest::Suggestion;
-use gpui::TestAppContext;
+use gpui::{TestAppContext, VisualTestContext};
 use parking_lot::Mutex;
 
-use super::support::Browser;
-use crate::keybindings::plugins::set_command_sink;
+use super::support::{Browser, OpenWindow};
+use crate::keybindings::page_keyboard::page_lost_keyboard;
+use crate::keybindings::plugins::{
+    CHORD_TIMEOUT, PluginBinding, PluginKeymapRegistry, set_command_sink,
+};
 use crate::plugins::commands::PluginCommandRegistry;
 
 const OWNER: &str = "plugin:youtube-summary";
@@ -36,34 +39,28 @@ fn listen(cx: &mut TestAppContext) -> Fired {
 }
 
 fn listed_actions(browser: &Browser, cx: &mut TestAppContext) -> Vec<String> {
-    browser
-        .handle
-        .update(cx, |view, _, cx| {
-            let mut ids = Vec::new();
-            for index in 0..16 {
-                view.panel.select(index, cx);
-                if let Some(Suggestion::Action { id, .. }) = view.panel.chosen()
-                    && !ids.contains(id)
-                {
-                    ids.push(id.clone());
-                }
+    browser.update(cx, |view, _, cx| {
+        let mut ids = Vec::new();
+        for index in 0..16 {
+            view.panel.select(index, cx);
+            if let Some(Suggestion::Action { id, .. }) = view.panel.chosen()
+                && !ids.contains(id)
+            {
+                ids.push(id.clone());
             }
-            ids
-        })
-        .expect("the window is open")
+        }
+        ids
+    })
 }
 
 fn select_action(browser: &Browser, cx: &mut TestAppContext, wanted: &str) {
-    browser
-        .handle
-        .update(cx, |view, _, cx| {
-            let found = (0..16).find(|index| {
-                view.panel.select(*index, cx);
-                matches!(view.panel.chosen(), Some(Suggestion::Action { id, .. }) if id == wanted)
-            });
-            assert!(found.is_some(), "{wanted} is a row in the command bar");
-        })
-        .expect("the window is open");
+    browser.update(cx, |view, _, cx| {
+        let found = (0..16).find(|index| {
+            view.panel.select(*index, cx);
+            matches!(view.panel.chosen(), Some(Suggestion::Action { id, .. }) if id == wanted)
+        });
+        assert!(found.is_some(), "{wanted} is a row in the command bar");
+    });
 }
 
 #[gpui::test]
@@ -135,17 +132,15 @@ fn a_plugin_command_row_runs_from_little_ardia_too(cx: &mut TestAppContext) {
         .expect("a little ardia window");
     cx.run_until_parked();
     let fired = listen(cx);
-    handle
-        .update(cx, |_, window, cx| {
-            window.dispatch_action(
-                Box::new(crate::keybindings::RunCommand {
-                    id: ACTION.into(),
-                    shortcut_modifiers: None,
-                }),
-                cx,
-            )
-        })
-        .expect("the window is open");
+    handle.with_view(cx, |_, window, cx| {
+        window.dispatch_action(
+            Box::new(crate::keybindings::RunCommand {
+                id: ACTION.into(),
+                shortcut_modifiers: None,
+            }),
+            cx,
+        )
+    });
     cx.run_until_parked();
     assert_eq!(*fired.lock(), vec![(OWNER.to_owned(), COMMAND.to_owned())]);
 }
@@ -190,4 +185,36 @@ fn the_open_command_bar_follows_plugins_starting_and_stopping(cx: &mut TestAppCo
         "a plugin that stops while the bar is open leaves it on the next keystroke"
     );
     assert!(fired.lock().is_empty());
+}
+
+#[gpui::test]
+fn a_page_losing_the_keyboard_ends_its_chord_and_its_waiting_shortcut(cx: &mut TestAppContext) {
+    let browser = Browser::open(cx);
+    let fired = listen(cx);
+    cx.update(|cx| {
+        for keys in ["ctrl-alt-y", "ctrl-alt-y g"] {
+            let binding = PluginBinding::new(OWNER, COMMAND, keys).expect("a shortcut");
+            let _ = cx
+                .default_global::<PluginKeymapRegistry>()
+                .register(binding)
+                .expect("a free shortcut");
+        }
+    });
+    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
+    visual.update(|window, _| window.activate_window());
+    for (leaves, runs) in [(true, 0), (false, 1)] {
+        for next in [Some("g"), None] {
+            fired.lock().clear();
+            visual.simulate_keystrokes("ctrl-alt-y");
+            if leaves {
+                page_lost_keyboard();
+            }
+            if let Some(next) = next {
+                visual.simulate_keystrokes(next);
+            }
+            visual.executor().advance_clock(CHORD_TIMEOUT);
+            visual.run_until_parked();
+            assert_eq!(fired.lock().len(), runs, "leaves: {leaves}, next: {next:?}");
+        }
+    }
 }

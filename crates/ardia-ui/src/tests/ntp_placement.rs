@@ -2,18 +2,13 @@ use ardia_state::Action;
 use ardia_state::settings::SettingsPatch;
 use gpui::TestAppContext;
 
-use super::support::{Browser, settle};
+use super::support::{Browser, FRAME, SETTLE_FRAMES, SteppedClock, settle, sleep_frames};
 use crate::host::UiHost as _;
+use crate::sidebar::motion_clock;
 
 fn open(cx: &mut TestAppContext, settings: SettingsPatch) -> Browser {
     let browser = Browser::open(cx);
-    browser.act(
-        cx,
-        Action::UpdateSettings {
-            patch: settings,
-            from_sync: false,
-        },
-    );
+    browser.patch(cx, settings);
     browser.redraw(cx);
     browser
 }
@@ -26,6 +21,7 @@ fn old_new_tab_bar_top(height: f32, under: f32) -> f32 {
 fn the_new_tab_hero_sits_where_the_old_app_puts_it_with_and_without_a_toolbar(
     cx: &mut TestAppContext,
 ) {
+    let _clock = SteppedClock::start();
     for (label, settings, under) in [
         ("toolbar", SettingsPatch::new(), 0.0),
         (
@@ -44,12 +40,7 @@ fn the_new_tab_hero_sits_where_the_old_app_puts_it_with_and_without_a_toolbar(
             })
             .expect("a blank tab");
         cx.run_until_parked();
-        browser.act(
-            cx,
-            Action::ActivateTab {
-                tab: outcome.tab.expect("a tab id"),
-            },
-        );
+        browser.activate_tab(cx, &outcome.tab.expect("a tab id"));
         settle(&browser, cx);
         let page = browser
             .bounds(cx, "new-tab-page")
@@ -70,19 +61,17 @@ fn engine_reports_the_active_page(browser: &Browser, cx: &mut TestAppContext, ur
     let Some(tab) = browser.state().active_tab(browser.window.as_str()).cloned() else {
         return;
     };
-    browser.act(
+    browser.update_page(
         cx,
-        Action::UpdatePage {
-            tab: tab.id.clone(),
-            update: ardia_state::PageUpdate {
-                url: Some(if url.is_empty() {
-                    tab.url.clone()
-                } else {
-                    url.to_owned()
-                }),
-                loading: Some(false),
-                ..ardia_state::PageUpdate::default()
-            },
+        &tab.id,
+        ardia_state::PageUpdate {
+            url: Some(if url.is_empty() {
+                tab.url.clone()
+            } else {
+                url.to_owned()
+            }),
+            loading: Some(false),
+            ..ardia_state::PageUpdate::default()
         },
     );
     settle(browser, cx);
@@ -92,6 +81,7 @@ fn engine_reports_the_active_page(browser: &Browser, cx: &mut TestAppContext, ur
 fn command_t_in_minimalism_after_an_engine_backed_new_tab_opens_the_command_bar(
     cx: &mut TestAppContext,
 ) {
+    let _clock = SteppedClock::start();
     for (top, url) in [
         (false, ""),
         (false, ardia_state::tabs::BLANK_ADDRESS),
@@ -101,13 +91,7 @@ fn command_t_in_minimalism_after_an_engine_backed_new_tab_opens_the_command_bar(
         let label = format!("horizontal {top}, engine page {url:?}");
         let browser = open(cx, SettingsPatch::new().set("minimalismMode", true));
         if top {
-            browser.act(
-                cx,
-                Action::SetTabLayout {
-                    window: Some(browser.window.clone()),
-                    layout: ardia_state::model::TabLayout::Top,
-                },
-            );
+            browser.set_tab_layout(cx, ardia_state::model::TabLayout::Top);
         }
         browser.new_tab(cx, "https://news.example/story");
         settle(&browser, cx);
@@ -143,17 +127,12 @@ fn command_t_in_minimalism_after_an_engine_backed_new_tab_opens_the_command_bar(
 
 #[gpui::test]
 fn command_l_on_an_empty_card_opens_the_new_tab_bar_with_the_open_tabs(cx: &mut TestAppContext) {
+    let _clock = SteppedClock::start();
     for top in [false, true] {
         let label = format!("horizontal {top}");
         let browser = open(cx, SettingsPatch::new().set("minimalismMode", true));
         if top {
-            browser.act(
-                cx,
-                Action::SetTabLayout {
-                    window: Some(browser.window.clone()),
-                    layout: ardia_state::model::TabLayout::Top,
-                },
-            );
+            browser.set_tab_layout(cx, ardia_state::model::TabLayout::Top);
         }
         for _ in 0..3 {
             browser.new_tab(cx, "https://news.example/story");
@@ -167,12 +146,7 @@ fn command_l_on_an_empty_card_opens_the_new_tab_bar_with_the_open_tabs(cx: &mut 
             })
             .expect("a blank tab");
         cx.run_until_parked();
-        browser.act(
-            cx,
-            Action::ActivateTab {
-                tab: outcome.tab.expect("a tab id"),
-            },
-        );
+        browser.activate_tab(cx, &outcome.tab.expect("a tab id"));
         settle(&browser, cx);
         browser.keys(cx, "escape");
         settle(&browser, cx);
@@ -199,6 +173,7 @@ fn command_l_on_an_empty_card_opens_the_new_tab_bar_with_the_open_tabs(cx: &mut 
 
 #[gpui::test]
 fn command_t_keeps_a_new_tab_bar_that_showed_by_itself_then_closes_it(cx: &mut TestAppContext) {
+    let _clock = SteppedClock::start();
     let browser = open(cx, SettingsPatch::new().set("minimalismMode", true));
     browser.new_tab(cx, "https://news.example/story");
     settle(&browser, cx);
@@ -235,4 +210,20 @@ fn command_t_keeps_a_new_tab_bar_that_showed_by_itself_then_closes_it(cx: &mut T
         !browser.view(cx, |view| view.panel.is_open()),
         "the next one closes it"
     );
+}
+
+#[gpui::test]
+fn settling_on_a_stepped_clock_moves_both_clocks_by_whole_frames(cx: &mut TestAppContext) {
+    let _clock = SteppedClock::start();
+    let browser = Browser::open(cx);
+    let motion = motion_clock::now();
+    let executor = cx.executor().now();
+    settle(&browser, cx);
+    let settled = FRAME * SETTLE_FRAMES;
+    assert_eq!(motion_clock::now(), motion + settled);
+    assert_eq!(cx.executor().now(), executor + settled);
+    sleep_frames(&browser, cx, 4);
+    let slept = settled + FRAME * 4;
+    assert_eq!(motion_clock::now(), motion + slept);
+    assert_eq!(cx.executor().now(), executor + slept);
 }

@@ -1,6 +1,6 @@
 use ardia_state::BookmarkId;
 use ardia_state::bookmarks::BookmarkNode;
-use gpui::{TestAppContext, VisualTestContext};
+use gpui::TestAppContext;
 
 use super::support::{Browser, active_profile as profile, bar_titles};
 use crate::UiHost;
@@ -35,13 +35,68 @@ fn the_bookmarks_page_lists_the_bar_beside_the_folder_tree(cx: &mut TestAppConte
     seed(&browser);
     browser.new_tab(cx, "ardia://bookmarks");
     assert!(browser.bounds(cx, "bookmarks-page").is_some());
-    let tree = browser
-        .bounds(cx, "bookmarks-tree")
-        .expect("the folder tree");
-    let list = browser.bounds(cx, "bookmarks-list").expect("the list");
+    let tree = browser.drawn(cx, "bookmarks-tree");
+    let list = browser.drawn(cx, "bookmarks-list");
     assert!(tree.right() <= list.left(), "the tree sits beside the list");
     assert!(browser.bounds(cx, "bookmark-row:Alpha").is_some());
     assert!(browser.bounds(cx, "bookmark-row:Work").is_some());
+}
+
+#[gpui::test]
+fn more_actions_has_matching_outer_insets(cx: &mut TestAppContext) {
+    let browser = Browser::open(cx);
+    seed(&browser);
+    browser.new_tab(cx, "ardia://bookmarks");
+    browser.click(cx, "bookmark-row:Alpha");
+    let row = browser.drawn(cx, "bookmark-row:Alpha");
+    let button = browser.drawn(cx, "bookmark-more-0");
+    let inset = button.top() - row.top();
+    assert_eq!(row.bottom() - button.bottom(), inset);
+    assert_eq!(row.right() - button.right(), inset);
+}
+
+#[gpui::test]
+fn selection_actions_stay_in_the_header_when_the_page_narrows(cx: &mut TestAppContext) {
+    let browser = Browser::open(cx);
+    seed(&browser);
+    browser.new_tab(cx, "ardia://bookmarks");
+    browser.click(cx, "bookmark-row:Alpha");
+    for width in [785., 675., 1180.] {
+        browser
+            .visual(cx)
+            .simulate_resize(gpui::size(gpui::px(width), gpui::px(650.)));
+        browser.redraw(cx);
+        let page = browser.drawn(cx, "bookmarks-page");
+        let list = browser.drawn(cx, "bookmarks-list");
+        let search = browser.drawn(cx, "page-search");
+        let cancel = browser.drawn(cx, "bookmarks-cancel-selection");
+        let delete = browser.drawn(cx, "bookmarks-delete");
+        assert!(cancel.right() <= delete.left());
+        assert!(delete.right() <= page.right() && delete.bottom() <= list.top());
+        assert!(search.right() <= cancel.left() || search.bottom() <= cancel.top());
+        if width >= 785. {
+            assert!(search.top() < delete.bottom() && delete.top() < search.bottom());
+        }
+    }
+    browser.click(cx, "bookmarks-cancel-selection");
+    assert!(browser.bounds(cx, "bookmarks-delete").is_none());
+}
+
+#[gpui::test]
+fn cancel_clears_the_bookmark_range_before_the_next_shift_click(cx: &mut TestAppContext) {
+    let browser = Browser::open(cx);
+    seed(&browser);
+    browser.new_tab(cx, "ardia://bookmarks");
+    browser.click(cx, "bookmark-row:Alpha");
+    browser.click_with(cx, "bookmark-row:Beta", gpui::Modifiers::shift());
+    browser.click(cx, "bookmarks-cancel-selection");
+    assert!(browser.bounds(cx, "bookmarks-delete").is_none());
+    assert!(browser.bounds(cx, "bookmarks-organize").is_some());
+    browser.click_with(cx, "bookmark-row:Gamma", gpui::Modifiers::shift());
+    browser.click(cx, "bookmarks-delete");
+    assert_eq!(bar_titles(&browser), ["Alpha", "Beta", "Work"]);
+    browser.click(cx, "bookmarks-undo-action");
+    assert_eq!(bar_titles(&browser), ["Alpha", "Beta", "Gamma", "Work"]);
 }
 
 #[gpui::test]
@@ -53,6 +108,13 @@ fn deleting_a_row_offers_undo(cx: &mut TestAppContext) {
     browser.keys(cx, "backspace");
     assert_eq!(bar_titles(&browser), ["Beta", "Gamma", "Work"]);
     assert!(browser.bounds(cx, "bookmarks-undo").is_some());
+    super::toast_frames::assert_message(
+        &browser,
+        cx,
+        "1 item deleted",
+        gpui::accesskit::Role::Status,
+        gpui::accesskit::Live::Polite,
+    );
     browser.click(cx, "bookmarks-undo-action");
     assert_eq!(bar_titles(&browser), ["Alpha", "Beta", "Gamma", "Work"]);
 }
@@ -89,7 +151,7 @@ fn row_menus_edit_bookmarks(cx: &mut TestAppContext) {
     seed(&browser);
     browser.new_tab(cx, "ardia://bookmarks");
     let row = browser.bounds(cx, "bookmark-row:Alpha").unwrap();
-    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
+    let mut visual = browser.visual(cx);
     visual.simulate_event(gpui::MouseDownEvent {
         button: gpui::MouseButton::Right,
         position: row.center(),
@@ -118,7 +180,7 @@ fn drag(
     from: gpui::Point<gpui::Pixels>,
     to: gpui::Point<gpui::Pixels>,
 ) {
-    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
+    let mut visual = browser.visual(cx);
     visual.simulate_mouse_down(from, gpui::MouseButton::Left, gpui::Modifiers::none());
     for step in 1..=6 {
         let t = step as f32 / 6.0;
@@ -153,7 +215,7 @@ fn dragging_moves_rows_into_folders_and_between_rows(cx: &mut TestAppContext) {
     let gamma = browser.bounds(cx, "bookmark-row:Gamma").unwrap();
     let beta = browser.bounds(cx, "bookmark-row:Beta").unwrap();
     let work = browser.bounds(cx, "bookmark-row:Work").unwrap();
-    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
+    let mut visual = browser.visual(cx);
     visual.simulate_mouse_down(
         beta.center(),
         gpui::MouseButton::Left,
@@ -176,4 +238,126 @@ fn dragging_moves_rows_into_folders_and_between_rows(cx: &mut TestAppContext) {
         ["Beta", "Gamma", "Work"],
         "a release lands on the row under the pointer, not the last move's aim"
     );
+}
+
+#[gpui::test]
+fn the_open_folder_is_marked_like_a_selected_row_not_with_the_accent(cx: &mut TestAppContext) {
+    let browser = Browser::open(cx);
+    seed(&browser);
+    browser.new_tab(cx, "ardia://bookmarks");
+    browser.redraw(cx);
+    let bounds = browser
+        .bounds(cx, "bookmarks-folder:Bookmarks Bar")
+        .expect("the open folder's row");
+    let visual = gpui::VisualTestContext::from_window(browser.handle.into(), cx);
+    visual.run_until_parked();
+    let (quads, scale) = browser
+        .handle
+        .update(cx, |_, window, _| {
+            (window.painted_quads(), window.scale_factor())
+        })
+        .expect("open");
+    let near = |a: gpui::ScaledPixels, b: gpui::Pixels| (a.0 / scale - f32::from(b)).abs() < 0.75;
+    let shown = quads
+        .iter()
+        .filter(|quad| {
+            near(quad.bounds.origin.x, bounds.origin.x)
+                && near(quad.bounds.origin.y, bounds.origin.y)
+                && near(quad.bounds.size.width, bounds.size.width)
+                && near(quad.bounds.size.height, bounds.size.height)
+        })
+        .find_map(|quad| quad.background.as_solid().filter(|fill| fill.a > 0.001))
+        .expect("the open folder paints a fill");
+    let (selected, accent) = browser.view(cx, |view| {
+        (view.look().p.row_selected, view.look().p.form_accent)
+    });
+    assert_eq!(shown, selected);
+    assert_ne!(shown, accent);
+}
+
+#[gpui::test]
+fn the_row_last_picked_is_the_one_a_screen_reader_is_on(cx: &mut TestAppContext) {
+    use super::support::a11y_focus;
+    use gpui::accesskit::Role;
+    let browser = Browser::open(cx);
+    seed(&browser);
+    browser.new_tab(cx, "ardia://bookmarks");
+    click(&browser, cx, "bookmark-row:Alpha");
+    let option = |title: &str| (Role::ListBoxOption, title.to_owned());
+    assert_eq!(a11y_focus(&browser, cx), option("Alpha"));
+    browser.click_with(
+        cx,
+        "bookmark-row:Gamma",
+        gpui::Modifiers {
+            shift: true,
+            ..Default::default()
+        },
+    );
+    assert_eq!(a11y_focus(&browser, cx), option("Gamma"));
+    click(&browser, cx, "bookmarks-cancel-selection");
+    assert_ne!(a11y_focus(&browser, cx).0, Role::ListBoxOption);
+}
+
+#[gpui::test]
+fn select_all_moves_a_screen_reader_off_a_row_that_was_dragged_away(cx: &mut TestAppContext) {
+    use super::support::a11y_focus;
+    use gpui::accesskit::Role;
+    let browser = Browser::open(cx);
+    seed(&browser);
+    browser.new_tab(cx, "ardia://bookmarks");
+    click(&browser, cx, "bookmark-row:Alpha");
+    let alpha = browser.drawn(cx, "bookmark-row:Alpha");
+    let work = browser.drawn(cx, "bookmark-row:Work");
+    drag(&browser, cx, alpha.center(), work.center());
+    assert_eq!(bar_titles(&browser), ["Beta", "Gamma", "Work"]);
+    browser.keys(cx, "cmd-a");
+    let option = |title: &str| (Role::ListBoxOption, title.to_owned());
+    assert_eq!(a11y_focus(&browser, cx), option("Beta"));
+}
+
+#[gpui::test]
+fn a_picked_row_scrolled_far_away_offers_no_unseen_button(cx: &mut TestAppContext) {
+    use super::support::a11y_focus;
+    use gpui::accesskit::Role;
+    let browser = Browser::open(cx);
+    let profile = profile(&browser);
+    for n in 0..200 {
+        let (name, url) = (format!("Page {n}"), format!("https://page-{n}.example/"));
+        edits::add_url_to_bar(browser.host.store(), &profile, &name, &url).unwrap();
+    }
+    browser.new_tab(cx, "ardia://bookmarks");
+    click(&browser, cx, "bookmark-row:Page 0");
+    let picked = (Role::ListBoxOption, "Page 0".to_owned());
+    let buttons_reached = |cx: &mut TestAppContext, back: bool| {
+        let mut reached = 0;
+        for _ in 0..80 {
+            browser.update(cx, |_, window, cx| {
+                if back {
+                    window.focus_prev(cx);
+                } else {
+                    window.focus_next(cx);
+                }
+            });
+            reached += usize::from(a11y_focus(&browser, cx).1 == "More actions");
+        }
+        reached
+    };
+    assert_eq!(a11y_focus(&browser, cx), picked);
+    assert_ne!(buttons_reached(cx, false), 0);
+    assert_ne!(buttons_reached(cx, true), 0);
+    click(&browser, cx, "bookmark-row:Page 0");
+    let list = browser.drawn(cx, "bookmarks-list");
+    browser.visual(cx).simulate_event(gpui::ScrollEvent {
+        position: list.center(),
+        delta: gpui::ScrollDelta::Pixels(gpui::point(gpui::px(0.), gpui::px(-4000.))),
+        ..Default::default()
+    });
+    browser.visual(cx).simulate_mouse_move(
+        gpui::point(gpui::px(1.), gpui::px(1.)),
+        None,
+        gpui::Modifiers::default(),
+    );
+    assert_eq!(a11y_focus(&browser, cx), picked);
+    assert_eq!(buttons_reached(cx, false), 0);
+    assert_eq!(buttons_reached(cx, true), 0);
 }

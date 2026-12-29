@@ -47,6 +47,8 @@ interface Page : AutoCloseable {
 
     fun visitDespiteCertificate(token: String): Boolean = false
 
+    fun expandBar() = Unit
+
     fun find(text: String)
 
     fun findNext()
@@ -62,6 +64,8 @@ interface Page : AutoCloseable {
     fun zoomOut()
 
     fun setDesktopSite(enabled: Boolean)
+
+    fun setFooterClearance(dp: Float) = Unit
 
     fun download(url: String, fileName: String? = null)
 
@@ -111,7 +115,9 @@ interface PageEngine {
 
     fun warmUp()
 
-    suspend fun clearWebsiteData(kinds: Set<WebsiteDataKind>)
+    val confirmsWebsiteDataDeletion: Boolean
+
+    suspend fun clearWebsiteData(kinds: Set<WebsiteDataKind>, stillWanted: () -> Boolean = { true }): Boolean
 
     fun cookieHeader(url: String, isPrivate: Boolean): String? = null
 

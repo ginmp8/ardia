@@ -47,13 +47,25 @@ impl AppCoordinator {
     }
 
     pub(crate) fn show_internal_page(&self, tab: &TabId, page: &InternalPage) {
-        let underneath = self.engine_page(tab).is_some() && *page != InternalPage::NewTab;
+        let home_opening = self.store.read(|state| {
+            state.tab(tab.as_str()).is_some_and(|listed| {
+                matches!(
+                    listed.live.new_tab_home,
+                    Some(
+                        ardia_state::new_tab_home::NewTabHome::Opening
+                            | ardia_state::new_tab_home::NewTabHome::Committed
+                    )
+                )
+            })
+        });
+        let underneath =
+            !home_opening && self.engine_page(tab).is_some() && *page != InternalPage::NewTab;
         {
             let mut bridge = self.bridge.lock();
             bridge.leave_engine_new_tab(tab);
             bridge.clear_tab_icon(tab);
-            bridge.take_theme_stale(tab);
         }
+        self.cover_page_theme(tab);
         self.dispatch_quietly(Action::UpdatePage {
             tab: tab.clone(),
             update: PageUpdate {
@@ -87,6 +99,7 @@ impl AppCoordinator {
         if let Some(engine_tab) = self.engine_tab(tab) {
             self.on_favicon(engine_tab, favicon);
         }
+        self.uncover_page_theme(tab);
     }
 
     pub(crate) fn leaves_internal_page_in_place(&self, tab: &TabId, target: &str) -> bool {

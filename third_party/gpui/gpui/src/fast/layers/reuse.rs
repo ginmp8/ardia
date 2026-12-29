@@ -17,8 +17,14 @@ use std::{ops::Range, rc::Rc};
 use crate::{
     App, Bounds, EntityId, GlobalElementId, Hitbox, LayoutId, PaintIndex, Pixels, Point,
     PrepaintStateIndex, Window,
-    fast::{dependencies::RenderDependencies, layers::input::LayerInput, retained::RetainedLayout},
+    fast::{
+        dependencies::RenderDependencies,
+        layers::{Layer, input::LayerInput},
+        retained::RetainedLayout,
+    },
 };
+
+pub(crate) type UndoPrepaint = (GlobalElementId, Box<dyn FnOnce(&mut Layer)>);
 
 /// Carries the prepaint records of the content of the layer of the
 /// container `id`, composited at `scroll_offset` in `viewport`, into the
@@ -39,6 +45,26 @@ pub(crate) fn carry_prepaint(
     let range = record.prepaint_range.clone();
     let a11y = record.a11y.clone();
     let input = &mut layer.input;
+    if window.retained_state.retryable_splice {
+        let source = range.clone();
+        let stale = input.stale;
+        let scrolled = input.scrolled;
+        let viewport = input.viewport;
+        let handle_offset = input.handle_offset.get();
+        window.retained_state.splice_layer_undo.push((
+            id.clone(),
+            Box::new(move |layer| {
+                if let Some(record) = &mut layer.record {
+                    record.prepaint_range = source;
+                }
+                layer.input.stale = stale;
+                layer.input.scrolled = scrolled;
+                layer.input.viewport = viewport;
+                layer.input.handle_offset.set(handle_offset);
+                layer.prepainted = None;
+            }),
+        ));
+    }
     let moved = delta != input.stale;
     input.scrolled = delta - input.stale;
     input.stale = delta;
@@ -115,6 +141,7 @@ pub(crate) fn carry_prepaint_records(
     if subtree.contains_focus() {
         next.focus = window.focus;
     }
+    window.keep_splice_replay_source(range, &start);
     crate::fast::a11y::carry(window, a11y, delta);
     // Content that deferred draws is never composited (spec §6.5).
     debug_assert_eq!(
@@ -268,24 +295,46 @@ pub(crate) fn follow_prepaint(
             && a.line_layout_index.lines_index >= c.line_layout_index.lines_index
             && b.line_layout_index.lines_index <= d.line_layout_index.lines_index
     };
-    let shift = |range: &Range<PrepaintStateIndex>| {
-        range.start.shifted(&from.start, to)..range.end.shifted(&from.start, to)
-    };
-    for layer in window.fast_layers.layers.values_mut() {
+    for (id, layer) in &mut window.fast_layers.layers {
         let current = layer
             .input
             .ranges_frame
             .is_some_and(|painted| painted + 1 == frame);
-        let Some(record) = layer.record.as_mut() else {
+        let Some(record) = layer.record.as_ref() else {
             continue;
         };
         if !current || !layer.rows.list || !inside(&record.prepaint_range) {
             continue;
         }
-        record.prepaint_range = shift(&record.prepaint_range);
-        layer.rows.follow_prepaint(&shift);
-        layer.input.prepaint_followed = Some(frame);
+        if window.retained_state.retryable_splice {
+            let source = from.start.clone();
+            let target = to.clone();
+            let followed = layer.input.prepaint_followed;
+            window.retained_state.splice_layer_undo.push((
+                id.clone(),
+                Box::new(move |layer| shift_list_prepaint(layer, &target, &source, followed)),
+            ));
+        }
+        shift_list_prepaint(layer, &from.start, to, Some(frame));
     }
+}
+
+fn shift_list_prepaint(
+    layer: &mut Layer,
+    from: &PrepaintStateIndex,
+    to: &PrepaintStateIndex,
+    followed: Option<u64>,
+) {
+    if let Some(record) = &mut layer.record {
+        let range = &record.prepaint_range;
+        record.prepaint_range = range.start.shifted(from, to)..range.end.shifted(from, to);
+        layer
+            .rows
+            .follow_prepaint(&|range: &Range<PrepaintStateIndex>| {
+                range.start.shifted(from, to)..range.end.shifted(from, to)
+            });
+    }
+    layer.input.prepaint_followed = followed;
 }
 
 /// Follows, as [`follow_prepaint`] does, the copy of the paint records the
@@ -383,6 +432,34 @@ pub(crate) fn keep_view_layout(
     }
 }
 
+pub(crate) fn own_paint_writes(
+    window: &mut Window,
+    id: Option<&GlobalElementId>,
+    since: u64,
+    cx: &App,
+) {
+    if let Some(painting) = window.fast_layers.painting.as_mut()
+        && let Some(kept) = id.and_then(|id| painting.view_layouts.get_mut(id))
+    {
+        kept.dependencies = kept
+            .dependencies
+            .with_own_writes(since, cx.entities.write_generation());
+    }
+}
+
+fn subtree_changed<'a, T: 'a>(
+    id: &GlobalElementId,
+    root: &T,
+    max_depth: usize,
+    mut layouts: impl Iterator<Item = (&'a GlobalElementId, &'a T)>,
+    mut changed: impl FnMut(&T) -> bool,
+) -> bool {
+    changed(root)
+        || (id.len() < max_depth
+            && layouts
+                .any(|(view, kept)| view.len() > id.len() && view.starts_with(id) && changed(kept)))
+}
+
 /// Lays out the view `id`, of entity `entity`, which is not dirty, as the
 /// layer whose content it is drawn in kept it, if one kept it and nothing it
 /// read changed since, returning its node and the layout: the frame is then
@@ -402,23 +479,29 @@ pub(crate) fn reuse_kept_layout(
     {
         return None;
     }
-    let kept = window.fast_layers.layers.values().find_map(|layer| {
+    let (record, kept) = window.fast_layers.layers.values().find_map(|layer| {
         let record = layer.record.as_ref()?;
-        record.view_layouts.get(id)
+        Some((record, record.view_layouts.get(id)?))
     })?;
-    let layout = kept.layout.clone();
+    let layout = &kept.layout;
     // A layout over no keys cannot keep its root.
     if layout.keys.is_empty() {
         return None;
     }
+    let inside_notified = window.inside_notified_view();
     if layout.rem_size != window.current_rem_size()
         || layout.text_style != window.text_style()
-        || cx.dependencies_changed(&kept.dependencies, window.inside_notified_view())
         || crate::fast::layers::invalidate::offset_read_changed(window, &kept.dependencies)
+        || subtree_changed(
+            id,
+            kept,
+            record.max_view_depth,
+            record.view_layouts.iter(),
+            |view| cx.dependencies_changed(&view.dependencies, inside_notified),
+        )
     {
         return None;
     }
-    let dependencies = kept.dependencies.clone();
     if !window
         .layout_engine
         .as_mut()
@@ -431,6 +514,59 @@ pub(crate) fn reuse_kept_layout(
         .next_frame
         .accessed_element_states
         .extend(layout.element_states.iter().cloned());
-    cx.replay_dependencies(&dependencies);
-    Some((layout.root, layout))
+    cx.replay_dependencies(&kept.dependencies);
+    Some((layout.root, layout.clone()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_flat_layer_checks_every_view_once_without_scanning_siblings() {
+        let views = (0..128u64)
+            .map(|i| GlobalElementId::new(&[i.into()]))
+            .collect::<Vec<_>>();
+        let mut inspected = 0;
+        let mut checked = 0;
+        for id in &views {
+            let entries = views
+                .iter()
+                .map(|view| (view, view))
+                .inspect(|_| inspected += 1);
+            assert!(!subtree_changed(id, id, 1, entries, |view| {
+                assert_eq!(view, id);
+                checked += 1;
+                false
+            }));
+        }
+        assert_eq!(checked, views.len());
+        assert_eq!(inspected, 0);
+    }
+
+    #[test]
+    fn every_subset_of_changed_views_matches_the_full_prefix_scan() {
+        use crate::ElementId::Integer;
+        let views = [
+            GlobalElementId::default(),
+            GlobalElementId::new(&[Integer(1)]),
+            GlobalElementId::new(&[Integer(1), Integer(2)]),
+            GlobalElementId::new(&[Integer(1), Integer(3)]),
+            GlobalElementId::new(&[Integer(1), Integer(2), Integer(4)]),
+            GlobalElementId::new(&[Integer(2)]),
+        ];
+        for mask in 0..1u32 << views.len() {
+            let changes = std::array::from_fn::<_, 6, _>(|i| mask & (1 << i) != 0);
+            for (id, changed) in views.iter().zip(&changes) {
+                let entries = views.iter().zip(&changes);
+                let expected = entries
+                    .clone()
+                    .any(|(view, dirty)| view.starts_with(id) && *dirty);
+                assert_eq!(
+                    subtree_changed(id, changed, 3, entries, |value| *value),
+                    expected
+                );
+            }
+        }
+    }
 }

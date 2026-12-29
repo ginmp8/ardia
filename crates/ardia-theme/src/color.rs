@@ -23,12 +23,7 @@ pub struct Oklab {
     pub b: f32,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum ColorSpace {
-    Srgb,
-    DisplayP3,
-}
-
+#[cfg(test)]
 const LINEAR_P3_TO_SRGB: [[f64; 3]; 3] = [
     [1.224_940_176_280_559_8, -0.224_940_176_280_559_96, 0.0],
     [-0.042_056_954_709_688_16, 1.042_056_954_709_688, 0.0],
@@ -109,10 +104,6 @@ impl RgbaColor {
         self.r.is_finite() && self.g.is_finite() && self.b.is_finite() && self.a.is_finite()
     }
 
-    pub fn clamped(self) -> Self {
-        Self::new(unit(self.r), unit(self.g), unit(self.b), unit(self.a))
-    }
-
     pub fn quantized(self) -> Self {
         Self::from(self.to_u8())
     }
@@ -159,15 +150,6 @@ impl RgbaColor {
     pub fn to_hex_rgb(self) -> String {
         let [r, g, b, _] = self.to_u8();
         format!("#{r:02X}{g:02X}{b:02X}")
-    }
-
-    pub fn to_css(self) -> String {
-        let [r, g, b, _] = self.to_u8();
-        format!("rgba({r},{g},{b},{})", trim_float(self.a))
-    }
-
-    pub fn premultiplied(self) -> Self {
-        Self::new(self.r * self.a, self.g * self.a, self.b * self.a, self.a)
     }
 
     pub fn over(self, under: Self) -> Self {
@@ -271,19 +253,12 @@ impl RgbaColor {
         Self::new(r as f32, g as f32, b as f32, a as f32)
     }
 
-    pub fn convert(self, from: ColorSpace, to: ColorSpace) -> Self {
-        match (from, to) {
-            (ColorSpace::Srgb, ColorSpace::DisplayP3) => self.srgb_to_display_p3(),
-            (ColorSpace::DisplayP3, ColorSpace::Srgb) => self.display_p3_to_srgb(),
-            _ => self,
-        }
-    }
-
     pub fn srgb_to_display_p3(self) -> Self {
         self.through(&LINEAR_SRGB_TO_P3)
     }
 
-    pub fn display_p3_to_srgb(self) -> Self {
+    #[cfg(test)]
+    pub(crate) fn display_p3_to_srgb(self) -> Self {
         self.through(&LINEAR_P3_TO_SRGB)
     }
 
@@ -302,6 +277,12 @@ impl RgbaColor {
 impl fmt::Display for RgbaColor {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&self.to_hex())
+    }
+}
+
+impl From<[f32; 3]> for RgbaColor {
+    fn from([r, g, b]: [f32; 3]) -> Self {
+        Self::new(r, g, b, 1.0)
     }
 }
 
@@ -459,16 +440,6 @@ fn byte(v: f32) -> u8 {
     (f64::from(unit(v)) * 255.0).round() as u8
 }
 
-fn trim_float(v: f32) -> String {
-    let text = format!("{:.3}", unit(v));
-    let text = text.trim_end_matches('0').trim_end_matches('.');
-    if text.is_empty() {
-        "0".to_owned()
-    } else {
-        text.to_owned()
-    }
-}
-
 fn parse_hex(hex: &str) -> Option<RgbaColor> {
     if !hex.bytes().all(|c| c.is_ascii_hexdigit()) {
         return None;
@@ -604,10 +575,6 @@ mod tests {
         assert_eq!(RgbaColor::hex(0x2A191F).to_hex(), "#2A191F");
         assert_eq!(RgbaColor::hexa(0x12121280).to_hex(), "#12121280");
         assert_eq!(RgbaColor::hex(0x123456).to_u32(), 0x123456FF);
-        assert_eq!(
-            RgbaColor::rgba8(120, 125, 134, 0.7).to_css(),
-            "rgba(120,125,134,0.7)"
-        );
     }
 
     #[test]

@@ -3,12 +3,13 @@ use std::sync::Arc;
 use ardia_state::windows::WindowKind;
 use gpui::{TestAppContext, VisualTestContext, WindowHandle};
 
+use super::support::OpenWindow;
 use crate::host_data::{ImportBrowser, ImportBrowserProfile};
 use crate::import::{ImportWindowView, PreferredSource, Stage, starting_source};
 use crate::mock::{HostCall, MockUiHost};
 use crate::{UiHost, bind_global_keybindings, open_import_window};
 
-fn open(
+pub(super) fn open(
     cx: &mut TestAppContext,
     browser: ImportBrowser,
 ) -> (Arc<MockUiHost>, WindowHandle<ImportWindowView>) {
@@ -26,7 +27,11 @@ fn open(
     (host, handle)
 }
 
-fn click(cx: &mut TestAppContext, handle: WindowHandle<ImportWindowView>, selector: &'static str) {
+pub(super) fn click(
+    cx: &mut TestAppContext,
+    handle: WindowHandle<ImportWindowView>,
+    selector: &'static str,
+) {
     let mut visual = VisualTestContext::from_window(handle.into(), cx);
     visual.run_until_parked();
     let at = visual
@@ -37,9 +42,58 @@ fn click(cx: &mut TestAppContext, handle: WindowHandle<ImportWindowView>, select
 }
 
 fn stage(cx: &mut TestAppContext, handle: WindowHandle<ImportWindowView>) -> Stage {
-    handle
-        .read_with(cx, |view, _| view.stage().clone())
-        .expect("open")
+    handle.read_view(cx, |view, _| view.stage().clone())
+}
+
+#[gpui::test]
+fn scrolling_import_keeps_the_viewport_below_the_traffic_lights(cx: &mut TestAppContext) {
+    use gpui::{ScrollDelta, ScrollEvent, point, px};
+
+    crate::window::caption_buttons::draw_as(Some(ardia_state::shortcuts::Platform::Mac));
+    let (host, handle) = open(cx, chrome());
+    let browsers = (0..12)
+        .map(|i| ImportBrowser {
+            id: format!("source-{i}"),
+            ..chrome()
+        })
+        .collect();
+    host.set_import_browsers(Some(browsers));
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    visual.run_until_parked();
+    let body = visual.debug_bounds("import-body").unwrap();
+    let first = visual.debug_bounds("import-source:source-0").unwrap();
+    let footer = visual.debug_bounds("import-start").unwrap();
+    assert!(body.top() >= px(crate::primitives::sheets::WINDOW_DRAG_HEIGHT));
+    assert!(body.bottom() <= footer.top());
+    let edge = |visual: &mut VisualTestContext| {
+        visual.update(|window, cx| {
+            window.refresh();
+            window.draw(cx).clear(cx);
+            let viewport = body.scale(window.scale_factor());
+            window
+                .rendered_scene()
+                .groups
+                .iter()
+                .filter_map(|group| group.scroll_blur)
+                .find(|blur| blur.bounds == viewport)
+                .expect("scrolled edges stay inside the body")
+        })
+    };
+    let rest = edge(&mut visual);
+    assert_eq!(rest.top.0, 0.);
+    assert!(rest.bottom.0 > 0.);
+    visual.simulate_event(ScrollEvent {
+        position: body.center(),
+        delta: ScrollDelta::Pixels(point(px(0.), px(-72.))),
+        ..Default::default()
+    });
+    visual.run_until_parked();
+    assert!(visual.debug_bounds("import-source:source-0").unwrap().top() < first.top());
+    assert_eq!(visual.debug_bounds("import-body"), Some(body));
+    assert_eq!(visual.debug_bounds("import-start"), Some(footer));
+    let scrolled = edge(&mut visual);
+    crate::window::caption_buttons::draw_as(None);
+    assert!(scrolled.top.0 > 0. && scrolled.bottom.0 > 0.);
 }
 
 fn chrome() -> ImportBrowser {
@@ -57,6 +111,47 @@ fn chrome() -> ImportBrowser {
         kinds: vec!["bookmarks".into(), "passwords".into(), "cookies".into()],
         needs_keychain: true,
         ..Default::default()
+    }
+}
+
+#[gpui::test]
+fn import_target_keeps_profile_colors_beside_the_check_in_both_menus(cx: &mut TestAppContext) {
+    use super::support::bounds;
+
+    let (host, handle) = open(cx, chrome());
+    host.dispatch(ardia_state::Action::CreateProfile {
+        name: "Work".into(),
+        color: Some(ardia_theme::ProfileColor::Green),
+        icon: None,
+    });
+    cx.run_until_parked();
+    let state = host.store().snapshot();
+    let selected = handle.read_view(cx, |view, _| view.target.clone()).unwrap();
+    host.set_menu_pick(Some(None));
+    click(cx, handle, "import-target");
+    let native = host
+        .take_calls()
+        .into_iter()
+        .find_map(|call| match call {
+            HostCall::ShowMenu(items) => Some(items),
+            _ => None,
+        })
+        .expect("native profile picker");
+    assert_eq!(native.len(), 2);
+    host.set_menu_pick(None);
+    click(cx, handle, "import-target");
+    let mut visual = VisualTestContext::from_window(handle.into(), cx);
+    let check = bounds(&mut visual, &format!("import-target:{selected}:check"));
+    for (item, id) in native.iter().zip(state.profile_order.iter()) {
+        let profile = state.profile(id.as_str()).unwrap();
+        let accent = ardia_theme::profile_accent(profile.look());
+        assert_eq!(item.id, id.as_str());
+        assert_eq!(item.title, profile.name);
+        assert_eq!(item.checked, *id == selected);
+        assert_eq!(item.swatch, Some(accent.to_u32() >> 8));
+        let dot = bounds(&mut visual, &format!("import-target:{id}:swatch"));
+        let title = bounds(&mut visual, &format!("import-target:{id}:title"));
+        assert!(check.right() <= dot.left() && dot.right() < title.left());
     }
 }
 
@@ -131,11 +226,9 @@ fn safari() -> ImportBrowser {
 
 fn send(cx: &mut TestAppContext, handle: WindowHandle<ImportWindowView>, command: &str) {
     let command = command.to_owned();
-    handle
-        .update(cx, |view, window, cx| {
-            view.handle_command(&command, window, cx);
-        })
-        .expect("open");
+    handle.with_view(cx, |view, window, cx| {
+        view.handle_command(&command, window, cx);
+    });
     cx.run_until_parked();
 }
 
@@ -195,7 +288,7 @@ fn a_refused_keychain_keeps_the_unlock_step_with_the_old_message(cx: &mut TestAp
     );
 }
 
-fn two_profiles() -> ImportBrowser {
+pub(super) fn two_profiles() -> ImportBrowser {
     let profile = |id: &str, default: bool| ImportBrowserProfile {
         id: id.into(),
         name: id.into(),
@@ -213,9 +306,7 @@ fn two_profiles() -> ImportBrowser {
 }
 
 fn picked_profiles(cx: &mut TestAppContext, handle: WindowHandle<ImportWindowView>) -> Vec<String> {
-    handle
-        .read_with(cx, |view, _| view.source_profiles.clone())
-        .expect("open")
+    handle.read_view(cx, |view, _| view.source_profiles.clone())
 }
 
 #[gpui::test]
@@ -287,14 +378,53 @@ fn arc_spaces_are_picked_and_carried_in_the_plan(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
+fn arc_without_readable_spaces_still_imports_its_profiles(cx: &mut TestAppContext) {
+    let mut browser = arc();
+    browser.kinds = vec!["bookmarks".into(), "tabs".into()];
+    browser.profiles[0].spaces.clear();
+    browser.profiles.push(ImportBrowserProfile {
+        id: "Profile 1".into(),
+        name: "Work".into(),
+        path: "/browsers/arc-work".into(),
+        ..Default::default()
+    });
+    let (host, handle) = open(cx, browser);
+    click(cx, handle, "import-start");
+    assert_eq!(stage(cx, handle), Stage::Profiles);
+    click(cx, handle, "import-profile:Profile 1");
+    click(cx, handle, "import-start");
+    let plan = last_plan(&host);
+    let picked: Vec<&str> = plan.profiles.iter().map(|p| p.id.as_str()).collect();
+    assert_eq!(picked, ["Default", "Profile 1"]);
+    assert!(plan.kinds.contains(&"bookmarks".to_owned()));
+}
+
+#[gpui::test]
+fn an_arc_profile_without_spaces_is_listed_beside_the_spaces(cx: &mut TestAppContext) {
+    let mut browser = arc();
+    browser.profiles.push(ImportBrowserProfile {
+        id: "Profile 1".into(),
+        name: "Work".into(),
+        path: "/browsers/arc-work".into(),
+        ..Default::default()
+    });
+    let (host, handle) = open(cx, browser);
+    click(cx, handle, "import-start");
+    click(cx, handle, "import-space:work");
+    click(cx, handle, "import-profile:Profile 1");
+    click(cx, handle, "import-start");
+    let plan = last_plan(&host);
+    assert_eq!(plan.spaces, ["home"]);
+    assert_eq!(plan.profiles.len(), 2);
+}
+
+#[gpui::test]
 fn closing_the_window_mid_import_cancels_it_and_forgets_the_key(cx: &mut TestAppContext) {
     let (host, handle) = open(cx, chrome());
     click(cx, handle, "import-start");
     click(cx, handle, "import-unlock");
     assert!(matches!(stage(cx, handle), Stage::Started { .. }));
-    handle
-        .update(cx, |_, window, _| window.remove_window())
-        .expect("open");
+    handle.with_view(cx, |_, window, _| window.remove_window());
     cx.run_until_parked();
     let calls = host.calls();
     assert!(calls.contains(&HostCall::CancelImport));
@@ -431,11 +561,30 @@ fn coming_back_to_the_app_rechecks_full_disk_access(cx: &mut TestAppContext) {
     let before = rechecks();
     let mut visual = VisualTestContext::from_window(handle.into(), cx);
     visual.deactivate_window();
-    handle
-        .update(cx, |_, window, _| window.activate_window())
-        .expect("open");
+    handle.with_view(cx, |_, window, _| window.activate_window());
     cx.run_until_parked();
     assert!(rechecks() > before);
+}
+
+#[gpui::test]
+fn the_open_window_follows_a_system_appearance_change(cx: &mut TestAppContext) {
+    let (host, handle) = open(cx, chrome());
+    host.dispatch(ardia_state::Action::UpdateSettings {
+        patch: ardia_state::settings::SettingsPatch::new().set("appearance", "auto"),
+        from_sync: false,
+    });
+    cx.run_until_parked();
+    let dark = |cx: &mut TestAppContext| handle.read_view(cx, |view, _| view.look.dark);
+    assert!(!dark(cx), "the window starts light");
+
+    let visual = VisualTestContext::from_window(handle.into(), cx);
+    visual.simulate_appearance_change(gpui::WindowAppearance::Dark);
+    assert!(
+        dark(cx),
+        "the look follows the system without a store change"
+    );
+    visual.simulate_appearance_change(gpui::WindowAppearance::Light);
+    assert!(!dark(cx), "the look follows the system back to light");
 }
 
 #[gpui::test]
@@ -483,14 +632,12 @@ fn picked(
     cx: &mut TestAppContext,
     handle: WindowHandle<ImportWindowView>,
 ) -> (Option<String>, Option<String>) {
-    handle
-        .read_with(cx, |view, _| {
-            (
-                view.chosen().map(|b| b.id.clone()),
-                view.missing_source().map(str::to_owned),
-            )
-        })
-        .expect("open")
+    handle.read_view(cx, |view, _| {
+        (
+            view.chosen().map(|b| b.id.clone()),
+            view.missing_source().map(str::to_owned),
+        )
+    })
 }
 
 fn shows(
@@ -527,9 +674,7 @@ fn every_found_by_app_browser_without_data_says_so_instead_of_picking_another(
         assert_eq!(picked(cx, handle), (Some("other".to_owned()), None), "{id}");
         assert!(!shows(cx, handle, "import-missing-source"), "{id}");
         assert!(shows(cx, handle, "import-data:bookmarks"), "{id}");
-        handle
-            .update(cx, |_, window, _| window.remove_window())
-            .expect("open");
+        handle.with_view(cx, |_, window, _| window.remove_window());
         cx.run_until_parked();
     }
 }
@@ -584,6 +729,98 @@ fn a_requested_source_never_starts_on_a_different_browser() {
 }
 
 #[gpui::test]
+fn an_unlock_answered_late_never_acts_on_the_browser_picked_since(cx: &mut TestAppContext) {
+    for refused in [false, true] {
+        let (host, handle) = open(cx, chrome());
+        host.set_import_browsers(Some(vec![chrome(), listed("edge", "Edge")]));
+        host.refuse_unlock(refused);
+        click(cx, handle, "import-start");
+        handle.with_view(cx, |view, window, cx| {
+            view.handle_command("import:start", window, cx);
+            crate::import::request_source("edge", "Edge", cx);
+        });
+        handle.with_view(cx, |view, window, cx| {
+            assert_eq!(view.chosen().map(|b| b.id.as_str()), Some("edge"));
+            view.handle_command("import:start", window, cx);
+            assert!(view.unlocking, "still asked");
+        });
+        cx.run_until_parked();
+        assert_eq!(stage(cx, handle), Stage::Unlock { error: None });
+        let ran = |call: &HostCall| matches!(call, HostCall::RunImport(_));
+        assert!(!host.calls().iter().any(ran), "refused: {refused}");
+        host.refuse_unlock(false);
+        click(cx, handle, "import-unlock");
+        assert_eq!(last_plan(&host).source_id, "edge");
+        handle.with_view(cx, |_, window, _| window.remove_window());
+        cx.run_until_parked();
+    }
+}
+
+#[gpui::test]
+fn an_unlock_answered_late_never_starts_choices_made_since(cx: &mut TestAppContext) {
+    const OTHER_BROWSER: &[&str] = &[
+        "import:again",
+        "import:source:edge",
+        "import:start",
+        "import:back",
+        "import:source:chrome",
+    ];
+    for leave in [&["import:back"][..], &["import:again"], OTHER_BROWSER] {
+        for refused in [false, true] {
+            let (host, handle) = open(cx, chrome());
+            host.set_import_browsers(Some(vec![chrome(), listed("edge", "Edge")]));
+            host.dispatch(ardia_state::Action::CreateProfile {
+                name: "Work".into(),
+                color: None,
+                icon: None,
+            });
+            cx.run_until_parked();
+            let state = host.store().snapshot();
+            let asked_for = handle.read_view(cx, |view, _| view.target.clone());
+            let target = state
+                .profiles
+                .keys()
+                .find(|id| Some(*id) != asked_for.as_ref())
+                .cloned()
+                .expect("another profile");
+            host.refuse_unlock(refused);
+            handle.with_view(cx, |view, window, cx| {
+                let pick = format!("import:target:{target}");
+                let again = [pick.as_str(), "import:kind:bookmarks", "import:start"];
+                let first = ["import:start", "import:start"];
+                for command in first.iter().chain(leave).chain(&again) {
+                    view.handle_command(command, window, cx);
+                }
+                assert_eq!(view.chosen().map(|b| b.id.as_str()), Some("chrome"));
+                assert_eq!(view.stage(), &Stage::Unlock { error: None });
+                assert!(view.unlocking, "the first question is still open");
+                view.handle_command("import:start", window, cx);
+            });
+            cx.run_until_parked();
+            let ran = |call: &HostCall| matches!(call, HostCall::RunImport(_));
+            assert!(!host.calls().iter().any(ran), "{leave:?} {refused}");
+            assert_eq!(stage(cx, handle), Stage::Unlock { error: None });
+            assert!(!handle.read_view(cx, |view, _| view.unlocking));
+            let forgot = |host: &MockUiHost| {
+                let calls = host.calls();
+                let keys = calls.iter().filter(|c| **c == HostCall::ForgetImportKeys);
+                keys.count()
+            };
+            assert_eq!(forgot(&host), 1, "{leave:?} {refused}");
+
+            host.refuse_unlock(false);
+            click(cx, handle, "import-unlock");
+            let plan = last_plan(&host);
+            assert_eq!(forgot(&host), 1, "an answer in time keeps its key");
+            assert_eq!(plan.target, Some(target));
+            assert_eq!(plan.kinds, ["passwords", "cookies"]);
+            handle.with_view(cx, |_, window, _| window.remove_window());
+            cx.run_until_parked();
+        }
+    }
+}
+
+#[gpui::test]
 fn importing_from_a_file_instead_ends_the_pending_request(cx: &mut TestAppContext) {
     let (host, handle) = open_requesting(cx, "helium", "Helium", Some(vec![chrome()]));
     assert_eq!(picked(cx, handle), (None, Some("Helium".to_owned())));
@@ -612,9 +849,7 @@ fn coming_back_to_the_window_rechecks_a_missing_requested_browser(cx: &mut TestA
     let before = rechecks();
     let mut visual = VisualTestContext::from_window(handle.into(), cx);
     visual.deactivate_window();
-    handle
-        .update(cx, |_, window, _| window.activate_window())
-        .expect("open");
+    handle.with_view(cx, |_, window, _| window.activate_window());
     cx.run_until_parked();
     assert!(rechecks() > before);
     host.set_import_browsers(Some(vec![chrome(), listed("aside", "Aside")]));
@@ -662,11 +897,9 @@ fn a_refused_engine_offer_stays_answered_when_the_run_reports_more_progress(
     host.set_import_progress(Some(progress.clone()));
     cx.run_until_parked();
     let line = |cx: &mut TestAppContext| {
-        handle
-            .read_with(cx, |view, _| {
-                view.progress().and_then(crate::import::engine_line)
-            })
-            .expect("open")
+        handle.read_view(cx, |view, _| {
+            view.progress().and_then(crate::import::engine_line)
+        })
     };
     let failure = Some("Ardia couldn't switch to Bad. Enter a URL that starts with http:// or https://. Check Settings › Profiles.".to_owned());
 
@@ -678,13 +911,11 @@ fn a_refused_engine_offer_stays_answered_when_the_run_reports_more_progress(
     cx.run_until_parked();
     assert_eq!(line(cx), failure, "later progress keeps the answer");
 
-    let offered = handle
-        .read_with(cx, |view, _| {
-            view.progress()
-                .and_then(|p| p.search_engine.as_ref())
-                .is_some_and(|n| n.offered)
-        })
-        .expect("open");
+    let offered = handle.read_view(cx, |view, _| {
+        view.progress()
+            .and_then(|p| p.search_engine.as_ref())
+            .is_some_and(|n| n.offered)
+    });
     assert!(
         !offered,
         "the offer button stays gone, so the failure counts once"

@@ -1,5 +1,4 @@
 use std::collections::BTreeMap;
-use std::ops::{BitOr, BitOrAssign};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Weak};
 
@@ -11,57 +10,8 @@ use futures::channel::mpsc;
 use gpui::{Context, Image, Task, Window};
 use parking_lot::Mutex;
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
-pub struct HostTopics(u16);
-
-impl HostTopics {
-    pub const NONE: HostTopics = HostTopics(0);
-    pub const EXTENSIONS: HostTopics = HostTopics(1);
-    pub const CAST: HostTopics = HostTopics(1 << 1);
-    pub const IMPORT: HostTopics = HostTopics(1 << 2);
-    pub const SYNC: HostTopics = HostTopics(1 << 3);
-    pub const SITE: HostTopics = HostTopics(1 << 4);
-    pub const PLUGINS: HostTopics = HostTopics(1 << 5);
-    pub const PEOPLE: HostTopics = HostTopics(1 << 6);
-    pub const PAGE: HostTopics = HostTopics(1 << 7);
-    pub const FILE_ICONS: HostTopics = HostTopics(1 << 8);
-    pub const UPDATES: HostTopics = HostTopics(1 << 9);
-    pub const PICTURES: HostTopics = HostTopics(1 << 10);
-    pub const MENU_CLOSED: HostTopics = HostTopics(1 << 11);
-    pub const MENU_BAR: HostTopics = HostTopics(1 << 12);
-    pub const PAGE_PRESSED: HostTopics = HostTopics(1 << 13);
-    pub const ALL: HostTopics = HostTopics(u16::MAX);
-
-    pub fn contains(self, other: HostTopics) -> bool {
-        self.0 & other.0 == other.0
-    }
-
-    pub fn intersects(self, other: HostTopics) -> bool {
-        self.0 & other.0 != 0
-    }
-
-    pub fn is_empty(self) -> bool {
-        self.0 == 0
-    }
-
-    pub fn without(self, other: HostTopics) -> HostTopics {
-        HostTopics(self.0 & !other.0)
-    }
-}
-
-impl BitOr for HostTopics {
-    type Output = HostTopics;
-
-    fn bitor(self, other: HostTopics) -> HostTopics {
-        HostTopics(self.0 | other.0)
-    }
-}
-
-impl BitOrAssign for HostTopics {
-    fn bitor_assign(&mut self, other: HostTopics) {
-        self.0 |= other.0;
-    }
-}
+mod topics;
+pub use topics::HostTopics;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct MediaCapture {
@@ -145,10 +95,6 @@ impl HostSignal {
     pub fn revision(&self) -> u64 {
         self.revision.load(Ordering::Acquire)
     }
-
-    pub fn listener_count(&self) -> usize {
-        self.listeners.lock().entries.len()
-    }
 }
 
 pub struct HostLink {
@@ -175,14 +121,14 @@ impl HostLink {
             let _ = sender.unbounded_send(topics);
         });
         let task = cx.spawn_in(window, async move |view, cx| {
+            let mut missed_one = false;
             while let Some(mut topics) = receiver.next().await {
                 while let Ok(more) = receiver.try_recv() {
                     topics |= more;
                 }
-                if view
-                    .update_in(cx, |view, window, cx| on_change(view, topics, window, cx))
-                    .is_err()
-                {
+                if !crate::store_link::deliver(&view, cx, &mut missed_one, |view, window, cx| {
+                    on_change(view, topics, window, cx)
+                }) {
                     break;
                 }
             }
@@ -254,9 +200,11 @@ impl ExtensionList {
 #[derive(Clone, Debug, PartialEq)]
 pub struct ExtensionPopupView {
     pub extension_id: String,
+    pub anchor: Option<crate::window::layout::Rect>,
     pub name: String,
     pub view: Option<NativeViewHandle>,
     pub size: (f32, f32),
+    pub content_scale: Option<f32>,
     pub sized: bool,
 }
 
@@ -461,7 +409,7 @@ pub fn capture_badge(camera: bool, microphone: bool, screen: bool) -> Option<Cap
     }
 }
 
-pub fn crx_paths(paths: &[String]) -> Vec<String> {
+pub fn looks_like_crx_paths(paths: &[String]) -> Vec<String> {
     let every_one_a_crx = !paths.is_empty()
         && paths.iter().all(|path| {
             let path = std::path::Path::new(path);
@@ -469,10 +417,22 @@ pub fn crx_paths(paths: &[String]) -> Vec<String> {
                 && path
                     .extension()
                     .is_some_and(|ext| ext.eq_ignore_ascii_case("crx"))
-                && std::fs::metadata(path).is_ok_and(|meta| meta.is_file())
         });
     if every_one_a_crx {
         paths.to_vec()
+    } else {
+        Vec::new()
+    }
+}
+
+pub fn crx_paths(paths: &[String]) -> Vec<String> {
+    let candidates = looks_like_crx_paths(paths);
+    if !candidates.is_empty()
+        && candidates
+            .iter()
+            .all(|path| std::fs::metadata(path).is_ok_and(|meta| meta.is_file()))
+    {
+        candidates
     } else {
         Vec::new()
     }
@@ -510,13 +470,7 @@ impl ExtensionInstallView {
     }
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct SidePanelView {
-    pub extension_id: String,
-    pub title: String,
-    pub icon: Option<Arc<Image>>,
-    pub view: Option<NativeViewHandle>,
-}
+pub use crate::popovers::side_panel::SidePanelView;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct CastPanel {
@@ -601,6 +555,10 @@ pub struct ImportBrowser {
 impl ImportBrowser {
     pub fn by_spaces(&self) -> bool {
         self.sidebar != ImportSidebar::None
+    }
+
+    pub fn picks_spaces(&self) -> bool {
+        self.sidebar == ImportSidebar::Zen || (self.by_spaces() && !self.spaces().is_empty())
     }
 
     pub fn spaces(&self) -> Vec<(&ImportBrowserProfile, &ImportSpace)> {
@@ -807,11 +765,13 @@ pub fn source_notes(extension: &ListedExtension, source_name: &str) -> String {
     }
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ImportProgress {
     pub run: u64,
     pub source: String,
+    pub source_id: String,
     pub preparing: usize,
+    pub quiet: Option<crate::import::QuietPart>,
     pub stages: Vec<ImportStage>,
     pub finished: bool,
     pub error: Option<String>,
@@ -828,17 +788,8 @@ impl ImportProgress {
             source: source.to_owned(),
             preparing: 1,
             stages,
-            finished: false,
-            error: None,
-            extensions: None,
-            notes: Vec::new(),
-            addresses: 0,
-            search_engine: None,
+            ..ImportProgress::default()
         }
-    }
-
-    pub fn stage_mut(&mut self, key: &str) -> Option<&mut ImportStage> {
-        self.stages.iter_mut().find(|stage| stage.key == key)
     }
 
     pub fn stage(&self, key: &str) -> Option<&ImportStage> {
@@ -987,7 +938,11 @@ pub fn ago(now: Millis, then: Millis) -> String {
 }
 
 pub fn folder_label(path: &str, home: Option<&str>) -> String {
-    folder_label_on(crate::platform_copy::PLATFORM, path, home)
+    folder_label_on(
+        crate::platform::PlatformProfile::current().platform,
+        path,
+        home,
+    )
 }
 
 pub fn folder_label_on(
@@ -995,17 +950,24 @@ pub fn folder_label_on(
     path: &str,
     home: Option<&str>,
 ) -> String {
-    if platform.is_mac()
-        && let Some((_, rest)) = path.split_once("com~apple~CloudDocs")
-    {
-        let parts: Vec<&str> = std::iter::once("iCloud Drive")
-            .chain(rest.split('/').filter(|part| !part.is_empty()))
-            .collect();
-        return parts.join(" › ");
+    if let Some(label) = crate::sync_api::cloud_provider_label(platform, path) {
+        return label;
     }
-    match home.and_then(|home| path.strip_prefix(home)) {
-        Some(rest) if rest.is_empty() || rest.starts_with('/') => format!("~{rest}"),
-        _ => path.to_owned(),
+    let windows = platform == crate::platform_copy::Platform::Windows;
+    let separator = |c: char| c == '/' || (windows && c == '\\');
+    let under_home = home.filter(|home| !home.is_empty()).and_then(|home| {
+        let head = path.get(..home.len())?;
+        let rest = &path[home.len()..];
+        let same = if windows {
+            head.eq_ignore_ascii_case(home)
+        } else {
+            head == home
+        };
+        (same && rest.chars().next().is_none_or(separator)).then_some(rest)
+    });
+    match under_home {
+        Some(rest) => format!("~{rest}"),
+        None => path.to_owned(),
     }
 }
 
@@ -1029,7 +991,7 @@ mod tests {
         drop(subscription);
         signal.emit(HostTopics::CAST);
         assert_eq!(cast_hits.load(Ordering::SeqCst), 1);
-        assert_eq!(signal.listener_count(), 0);
+        assert!(signal.listeners.lock().entries.is_empty());
     }
 
     #[test]
@@ -1103,7 +1065,7 @@ mod tests {
                 ImportStage::new("history", "History"),
             ],
         );
-        let bookmarks = progress.stage_mut("bookmarks").unwrap();
+        let bookmarks = &mut progress.stages[0];
         bookmarks.state = StageState::Running;
         bookmarks.done = 5;
         bookmarks.total = Some(20);
@@ -1165,9 +1127,36 @@ mod tests {
             );
         }
         assert_eq!(
-            folder_label("/Users/me/Dropbox/Sync", Some("/Users/me")),
+            folder_label_on(mac, "/Users/me/Dropbox/Sync", Some("/Users/me")),
             "~/Dropbox/Sync"
         );
+        assert_eq!(
+            folder_label("/Users/me/Custom/Sync", Some("/Users/me")),
+            "~/Custom/Sync"
+        );
         assert_eq!(folder_label("/Volumes/X", Some("/Users/me")), "/Volumes/X");
+        let windows = crate::platform_copy::Platform::Windows;
+        let home = Some("C:\\Users\\me");
+        for (path, label) in [
+            (
+                "C:\\Users\\me\\OneDrive\\Ardia Sync",
+                "OneDrive › Ardia Sync",
+            ),
+            (
+                "C:\\Users\\me\\OneDrive - Contoso\\Ardia Sync",
+                "OneDrive - Contoso › Ardia Sync",
+            ),
+            ("C:\\Users\\me\\Dropbox\\Sync", "Dropbox › Sync"),
+            ("c:\\users\\ME\\Custom\\Ardia Sync", "~\\Custom\\Ardia Sync"),
+            (
+                "C:\\Users\\me\\iCloudDrive\\Ardia Sync",
+                "iCloud Drive › Ardia Sync",
+            ),
+            ("G:\\My Drive\\Ardia Sync", "Google Drive › Ardia Sync"),
+            ("D:\\Sync\\Ardia Sync", "D:\\Sync\\Ardia Sync"),
+            ("C:\\Users\\meg\\Ardia Sync", "C:\\Users\\meg\\Ardia Sync"),
+        ] {
+            assert_eq!(folder_label_on(windows, path, home), label);
+        }
     }
 }

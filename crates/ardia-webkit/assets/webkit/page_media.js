@@ -18,6 +18,7 @@
   const detailOf = Object.getOwnPropertyDescriptor(CustomEvent.prototype, "detail").get;
   const connected = Object.getOwnPropertyDescriptor(Node.prototype, "isConnected").get;
   const { stringify, parse } = JSON;
+  const { create: newObject } = Object;
   const Custom = CustomEvent;
   const Mouse = MouseEvent;
   const now = Date.now;
@@ -143,6 +144,46 @@
       );
     };
   }
+  const keyStatus = (status) => {
+    switch (status) {
+      case "usable":
+        return "key_status_usable";
+      case "expired":
+        return "key_status_expired";
+      case "output-restricted":
+        return "key_status_output_restricted";
+      case "output-downscaled":
+        return "key_status_output_downscaled";
+      case "internal-error":
+        return "key_status_internal_error";
+      default:
+        return null;
+    }
+  };
+  const keyStatusesOf = getter(window.MediaKeySession && MediaKeySession.prototype, "keyStatuses");
+  const eachKeyStatus = window.MediaKeyStatusMap && MediaKeyStatusMap.prototype.forEach;
+  const createKeySession = window.MediaKeys && MediaKeys.prototype.createSession;
+  if (watched && typeof createKeySession === "function" && typeof eachKeyStatus === "function") {
+    MediaKeys.prototype.createSession = asNative(createKeySession, (create, self, args) => {
+      const session = apply(create, self, args);
+      try {
+        const seen = newObject(null);
+        const note = (status) => {
+          const reason = keyStatus(status);
+          if (!reason || seen[reason]) return;
+          seen[reason] = true;
+          fault(reason);
+        };
+        const changed = () => {
+          try {
+            apply(eachKeyStatus, read(keyStatusesOf, session), [(status) => note(status)]);
+          } catch (e) {}
+        };
+        apply(listen, session, ["keystatuseschange", changed]);
+      } catch (e) {}
+      return session;
+    });
+  }
   const LegacyKeys = window.WebKitMediaKeys;
   const legacySessionErrorOf = getter(window.WebKitMediaKeySession && WebKitMediaKeySession.prototype, "error");
   const legacyErrorCodeOf = getter(window.WebKitMediaKeyError && WebKitMediaKeyError.prototype, "code");
@@ -217,7 +258,7 @@
       const state = args[0];
       position =
         state && typeof state === "object"
-          ? { duration: +state.duration, position: +(state.position || 0), playbackRate: +(state.playbackRate || 1), at: now(), id: ++samples, playing: self.playbackState === "playing" }
+          ? { duration: +state.duration, endless: +state.duration === Infinity, position: +(state.position || 0), playbackRate: +(state.playbackRate || 1), at: now(), id: ++samples, playing: self.playbackState === "playing" }
           : null;
       notify();
       return result;
@@ -284,72 +325,5 @@
     });
     return disguised;
   };
-  if (isTop && window.isSecureContext && window.Navigator) {
-    const navigatorProto = window.Navigator.prototype;
-    const PromiseType = Promise;
-    const { reject: promiseReject, resolve: promiseResolve } = Promise;
-    const promiseThen = Promise.prototype.then;
-    const { trunc } = Math;
-    const MAX_BADGE = 9007199254740991;
-    const badgeCount = (contents) => {
-      if (contents === undefined) return null;
-      const n = trunc(+contents);
-      if (!isFinite(n)) throw new TypeError("Failed to execute 'setAppBadge' on 'Navigator': Value is not of type 'unsigned long long'.");
-      if (n < 0 || n > MAX_BADGE) throw new TypeError("Failed to execute 'setAppBadge' on 'Navigator': Value is outside the 'unsigned long long' value range.");
-      return n === 0 ? 0 : n;
-    };
-    const ignore = () => {};
-    const BADGE_GAP_MS = 250;
-    const clock = Date.now;
-    let shownBadge;
-    let nextBadge;
-    let sentAt = -Infinity;
-    let queued = false;
-    const sendBadge = () => {
-      queued = false;
-      if (nextBadge === shownBadge) return;
-      shownBadge = nextBadge;
-      sentAt = clock();
-      send("appBadge", nextBadge === null ? { flag: true } : { count: nextBadge });
-    };
-    const noteBadge = (count) => {
-      nextBadge = count;
-      if (queued) return;
-      const wait = sentAt + BADGE_GAP_MS - clock();
-      if (wait <= 0) return sendBadge();
-      queued = true;
-      setTimeout(guard(sendBadge), wait);
-    };
-    const afterChrome = (result, count) => {
-      if (result && typeof result === "object") guard(() => apply(promiseThen, result, [() => noteBadge(count), ignore]))();
-      return result;
-    };
-    const install = (name, native, run) =>
-      typeof native === "function"
-        ? (navigatorProto[name] = asNative(native, (target, self, args) => (self === navigator ? run(target, self, args) : apply(target, self, args))))
-        : Object.defineProperty(navigatorProto, name, {
-            value: {
-              [name]() {
-                if (this !== navigator) return apply(promiseReject, PromiseType, [new TypeError("Illegal invocation")]);
-                return run(null, this, arguments);
-              },
-            }[name],
-            writable: true,
-            enumerable: true,
-            configurable: true,
-          });
-    install("setAppBadge", navigatorProto.setAppBadge, (target, self, args) => {
-      let count;
-      try {
-        count = badgeCount(args[0]);
-      } catch (e) {
-        return apply(promiseReject, PromiseType, [e]);
-      }
-      if (!target) return afterChrome(apply(promiseResolve, PromiseType, []), count);
-      return afterChrome(apply(target, self, count === null ? [] : [count]), count);
-    });
-    install("clearAppBadge", navigatorProto.clearAppBadge, (target, self) =>
-      afterChrome(target ? apply(target, self, []) : apply(promiseResolve, PromiseType, []), 0),
-    );
-  }
+  ARDIA_APP_BADGE
 })();

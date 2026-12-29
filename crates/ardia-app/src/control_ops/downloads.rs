@@ -6,9 +6,11 @@ use ardia_state::downloads::{
 };
 use serde_json::{Value, json};
 
-use super::kit::{bad, didnt, failed, later, now, page, profile_arg, refused, shown};
+use super::kit::{
+    bad, didnt, failed, later, no_window, now, or_done, page_of, profile_arg, refused, shown,
+};
 use super::schema;
-use super::table::{Done, Run, SocketMethod};
+use super::table::{Done, SocketMethod, method};
 use crate::coordinator::AppCoordinator;
 use crate::ipc::ControlError;
 
@@ -21,7 +23,7 @@ fn state_name(d: &Download) -> &'static str {
 }
 
 fn row(d: &Download) -> Value {
-    json!({
+    let mut row = json!({
         "id": d.id,
         "url": d.url,
         "filename": d.filename,
@@ -36,28 +38,27 @@ fn row(d: &Download) -> Value {
         "mimeType": d.mime_type,
         "profile": download_engine_profile(d),
         "startTime": d.start_time.map(ardia_state::json::js_number),
-    })
+    });
+    if d.state == DownloadState::Failed
+        && let Some(reason) = d.failure_reason
+    {
+        row["failureReason"] = json!(reason);
+    }
+    row
 }
 
-fn own_downloads(s: &BrowserState) -> Vec<Download> {
+fn own_downloads(s: &BrowserState) -> impl Iterator<Item = &Download> {
     s.downloads
         .items()
         .iter()
         .filter(|d| download_session(s, d).is_none())
-        .cloned()
-        .collect()
 }
 
 fn download_of(s: &BrowserState, value: Option<&Value>) -> Result<Download, ControlError> {
     own_downloads(s)
-        .into_iter()
         .find(|d| value.and_then(Value::as_str) == Some(d.id.as_str()))
-        .ok_or_else(|| {
-            ControlError::new(
-                "no_window",
-                format!("There's no download {}.", shown(value)),
-            )
-        })
+        .cloned()
+        .ok_or_else(|| no_window(format!("There's no download {}.", shown(value))))
 }
 
 fn engine_dir(c: &AppCoordinator, s: &BrowserState, p: &Value) -> Result<String, ControlError> {
@@ -77,8 +78,7 @@ fn list(c: &AppCoordinator, _: u64, p: &Value) -> Result<Value, ControlError> {
         None => None,
     };
     let wanted = p.get("state").and_then(Value::as_str);
-    let rows = own_downloads(&s)
-        .iter()
+    let rows: Vec<&Download> = own_downloads(&s)
         .filter(|d| {
             wanted_profile.as_ref().is_none_or(|(profile, dir)| {
                 download_belongs_to(&s, d, profile)
@@ -88,9 +88,8 @@ fn list(c: &AppCoordinator, _: u64, p: &Value) -> Result<Value, ControlError> {
             })
         })
         .filter(|d| wanted.is_none_or(|w| state_name(d) == w))
-        .map(row)
         .collect();
-    Ok(page(rows, p))
+    Ok(page_of(rows, p, row))
 }
 
 fn in_progress(d: &Download) -> Option<String> {
@@ -106,10 +105,7 @@ fn engine_call(
     done: Done,
 ) {
     let s = now(c);
-    let d = match download_of(&s, p.get("id")) {
-        Ok(d) => d,
-        Err(e) => return done(Err(e)),
-    };
+    let d = or_done!(download_of(&s, p.get("id")), done);
     if let Some(problem) = when(&d) {
         return done(Err(refused(problem)));
     }
@@ -213,10 +209,7 @@ fn gone(d: &Download, reveal: bool) -> ControlError {
 }
 
 fn open(c: &AppCoordinator, _: u64, p: Value, done: Done) {
-    let d = match finished_file(c, &p, false) {
-        Ok(d) => d,
-        Err(e) => return done(Err(e)),
-    };
+    let d = or_done!(finished_file(c, &p, false), done);
     let opened = c.open_download_file(&d.path);
     later(c, done, async move {
         if opened.await.unwrap_or(false) {
@@ -227,12 +220,16 @@ fn open(c: &AppCoordinator, _: u64, p: Value, done: Done) {
     });
 }
 
-fn reveal(c: &AppCoordinator, _: u64, p: &Value) -> Result<Value, ControlError> {
-    let d = finished_file(c, p, true)?;
-    if !crate::native_ui::reveal_path(&d.path) {
-        return Err(gone(&d, true));
-    }
-    Ok(json!({ "ok": true }))
+fn reveal(c: &AppCoordinator, _: u64, p: Value, done: Done) {
+    let d = or_done!(finished_file(c, &p, true), done);
+    let shown = crate::native_ui::shell::reveal_path_result(&d.path);
+    later(c, done, async move {
+        if shown.await {
+            Ok(json!({ "ok": true }))
+        } else {
+            Err(gone(&d, true))
+        }
+    });
 }
 
 fn remove(c: &AppCoordinator, _: u64, p: &Value) -> Result<Value, ControlError> {
@@ -253,16 +250,10 @@ fn remove(c: &AppCoordinator, _: u64, p: &Value) -> Result<Value, ControlError> 
 
 fn clear(c: &AppCoordinator, _: u64, _: &Value) -> Result<Value, ControlError> {
     let s = now(c);
-    let before = own_downloads(&s).len();
-    for d in own_downloads(&s)
-        .iter()
-        .filter(|d| d.state != DownloadState::Downloading)
-    {
-        let _ = c.dispatch_action(Action::RemoveDownload {
-            id: d.id.to_string(),
-        });
-    }
-    Ok(json!({ "removed": before - own_downloads(&now(c)).len() }))
+    let ids: Vec<_> = own_downloads(&s).map(|d| d.id.clone()).collect();
+    let before = ids.len();
+    let _ = c.dispatch_action(Action::RemoveDownloads { ids });
+    Ok(json!({ "removed": before - own_downloads(&now(c)).count() }))
 }
 
 fn settings_reply(value: &Value) -> Value {
@@ -275,10 +266,7 @@ fn settings_reply(value: &Value) -> Value {
 
 fn settings(c: &AppCoordinator, _: u64, p: Value, done: Done) {
     let s = now(c);
-    let dir = match engine_dir(c, &s, &p) {
-        Ok(dir) => dir,
-        Err(e) => return done(Err(e)),
-    };
+    let dir = or_done!(engine_dir(c, &s, &p), done);
     let Some(engine) = c.engine() else {
         return done(Err(failed("The engine isn't running.")));
     };
@@ -309,10 +297,7 @@ fn set_settings(c: &AppCoordinator, connection: u64, p: Value, done: Done) {
         return done(Err(bad("folder is an absolute path.")));
     }
     let s = now(c);
-    let dir = match engine_dir(c, &s, &p) {
-        Ok(dir) => dir,
-        Err(e) => return done(Err(e)),
-    };
+    let dir = or_done!(engine_dir(c, &s, &p), done);
     let Some(engine) = c.engine() else {
         return done(Err(failed("The engine isn't running.")));
     };
@@ -356,124 +341,73 @@ fn download_params() -> Value {
     )
 }
 
+const REVEAL_WAIT: std::time::Duration =
+    crate::native_ui::shell::REVEAL_TIMEOUT.saturating_add(std::time::Duration::from_secs(1));
+
 pub const METHODS: &[SocketMethod] = &[
-    SocketMethod {
-        name: "downloads.list",
-        mutates: false,
-        description: "Downloads, newest first, with progress and where the file is",
-        params: || {
-            schema::obj(
-                json!({
-                    "profile": schema::profile(),
-                    "state": schema::one_of(&["downloading", "finished", "failed", "cancelled"], "Only downloads in this state"),
-                    "limit": schema::page_limit(),
-                    "offset": schema::page_offset()
-                }),
-                &[],
-            )
-        },
-        result: "{items: [download], total, nextOffset}",
-        run: Run::Now(list),
-        wait: None,
+    method! {
+        "downloads.list", false, Now(list), "{items: [download], total, nextOffset}",
+        "Downloads, newest first, with progress and where the file is",
+        schema::obj(json!({
+            "profile": schema::profile(),
+            "state": schema::one_of(&["downloading", "finished", "failed", "cancelled"], "Only downloads in this state"),
+            "limit": schema::page_limit(),
+            "offset": schema::page_offset()
+        }), &[])
     },
-    SocketMethod {
-        name: "downloads.pause",
-        mutates: true,
-        description: "Pause a download",
-        params: download_params,
-        result: "{ok}",
-        run: Run::Later(pause),
-        wait: None,
+    method! {
+        "downloads.pause", true, Later(pause), "{ok}",
+        "Pause a download",
+        download_params()
     },
-    SocketMethod {
-        name: "downloads.resume",
-        mutates: true,
-        description: "Resume a paused download",
-        params: download_params,
-        result: "{ok}",
-        run: Run::Later(resume),
-        wait: None,
+    method! {
+        "downloads.resume", true, Later(resume), "{ok}",
+        "Resume a paused download",
+        download_params()
     },
-    SocketMethod {
-        name: "downloads.cancel",
-        mutates: true,
-        description: "Cancel a download",
-        params: download_params,
-        result: "{ok}",
-        run: Run::Later(cancel),
-        wait: None,
+    method! {
+        "downloads.cancel", true, Later(cancel), "{ok}",
+        "Cancel a download",
+        download_params()
     },
-    SocketMethod {
-        name: "downloads.keep",
-        mutates: true,
-        description: "Keep a download Ardia held as dangerous",
-        params: download_params,
-        result: "{ok}",
-        run: Run::Later(keep),
-        wait: None,
+    method! {
+        "downloads.keep", true, Later(keep), "{ok}",
+        "Keep a download Ardia held as dangerous",
+        download_params()
     },
-    SocketMethod {
-        name: "downloads.open",
-        mutates: true,
-        description: "Open a finished download with its app",
-        params: download_params,
-        result: "{ok}",
-        run: Run::Later(open),
-        wait: Some(super::table::A_PERSON_ANSWERS),
+    method! {
+        "downloads.open", true, Later(open) wait Some(super::table::A_PERSON_ANSWERS), "{ok}",
+        "Open a finished download with its app",
+        download_params()
     },
-    SocketMethod {
-        name: "downloads.reveal",
-        mutates: true,
-        description: "Show a finished download in Finder",
-        params: download_params,
-        result: "{ok}",
-        run: Run::Now(reveal),
-        wait: None,
+    method! {
+        "downloads.reveal", true, Later(reveal) wait Some(REVEAL_WAIT), "{ok}",
+        "Show a finished download in Finder",
+        download_params()
     },
-    SocketMethod {
-        name: "downloads.remove",
-        mutates: true,
-        description: "Remove a download from the list (the file stays)",
-        params: download_params,
-        result: "{ok}",
-        run: Run::Now(remove),
-        wait: None,
+    method! {
+        "downloads.remove", true, Now(remove), "{ok}",
+        "Remove a download from the list (the file stays)",
+        download_params()
     },
-    SocketMethod {
-        name: "downloads.clear",
-        mutates: true,
-        description: "Remove every download that isn't running from the list",
-        params: schema::empty,
-        result: "{removed}",
-        run: Run::Now(clear),
-        wait: None,
+    method! {
+        "downloads.clear", true, Now(clear), "{removed}",
+        "Remove every download that isn't running from the list",
+        schema::empty()
     },
-    SocketMethod {
-        name: "downloads.settings",
-        mutates: false,
-        description: "Where a profile saves downloads and whether it asks",
-        params: schema::optional_profile,
-        result: "{folder, askWhereToSave, managed}",
-        run: Run::Later(settings),
-        wait: None,
+    method! {
+        "downloads.settings", false, Later(settings), "{folder, askWhereToSave, managed}",
+        "Where a profile saves downloads and whether it asks",
+        schema::optional_profile()
     },
-    SocketMethod {
-        name: "downloads.setSettings",
-        mutates: true,
-        description: "Change where a profile saves downloads and whether it asks",
-        params: || {
-            schema::obj(
-                json!({
-                    "profile": schema::profile(),
-                    "folder": schema::text("An absolute folder path"),
-                    "askWhereToSave": schema::bool("Ask where to save each file")
-                }),
-                &[],
-            )
-        },
-        result: "{folder, askWhereToSave, managed}",
-        run: Run::Later(set_settings),
-        wait: None,
+    method! {
+        "downloads.setSettings", true, Later(set_settings), "{folder, askWhereToSave, managed}",
+        "Change where a profile saves downloads and whether it asks",
+        schema::obj(json!({
+            "profile": schema::profile(),
+            "folder": schema::text("An absolute folder path"),
+            "askWhereToSave": schema::bool("Ask where to save each file")
+        }), &[])
     },
 ];
 
@@ -486,6 +420,31 @@ mod tests {
     use ardia_state::{BrowserStore, ProfileId};
     use ardia_theme::ProfileColor;
     use std::sync::Arc;
+
+    #[test]
+    fn reveal_allows_time_for_the_folder_fallback_after_the_file_manager_times_out() {
+        let method = crate::control_ops::table::find("downloads.reveal").unwrap();
+        assert!(matches!(
+            method.run,
+            crate::control_ops::table::Run::Later(_)
+        ));
+        assert!(
+            method
+                .wait
+                .is_some_and(|wait| wait > crate::native_ui::shell::REVEAL_TIMEOUT)
+        );
+    }
+
+    #[test]
+    fn download_rows_only_include_a_known_failure_reason() {
+        let mut download: Download =
+            serde_json::from_value(json!({"id": "d", "state": "failed"})).unwrap();
+        assert!(row(&download).get("failureReason").is_none());
+        download.failure_reason = Some(ardia_state::downloads::DownloadFailureReason::AccessDenied);
+        assert_eq!(row(&download)["failureReason"], "accessDenied");
+        download.state = DownloadState::Finished;
+        assert!(row(&download).get("failureReason").is_none());
+    }
 
     #[test]
     fn list_keeps_trailing_space_and_nested_profile_folders_distinct() {

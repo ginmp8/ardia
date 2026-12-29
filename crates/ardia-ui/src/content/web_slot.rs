@@ -4,23 +4,25 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use crate::scale::px;
-use ardia_engine::{PageHole, Rect};
+use ardia_engine::{PageHole, PageSlot, Rect};
 use ardia_state::omnibox::url::display_url;
 use ardia_state::tabs::Tab;
 use ardia_state::{TabId, WindowId};
 use gpui::{
-    AnyElement, App, Bounds, DevicePixels, FontWeight, ForeignWindowShade, IntoElement, NativeView,
+    AnyElement, App, Bounds, DevicePixels, ForeignWindowShade, IntoElement, NativeView,
     ParentElement, Pixels, SharedString, Styled, Window, canvas, div, prelude::*, relative,
 };
 
+use super::page_cuts::{holes_by_tab, shade_id};
 use crate::look::Palette;
 use crate::primitives::controls::spinner;
-use crate::primitives::favicon::render_favicon;
+use crate::primitives::{favicon::render_favicon, tokens::space};
 use crate::window::chrome::{Chrome, tab_title};
+use crate::window::layout::RoundEach;
 
 #[derive(Default)]
 struct Measured {
-    frames: Vec<(TabId, Rect)>,
+    frames: Vec<(TabId, PageSlot)>,
     holes: Vec<(usize, PageHole)>,
     shades: Vec<(usize, f32)>,
 }
@@ -38,7 +40,7 @@ impl PageSlots {
     pub(crate) fn collect(
         host: &Arc<dyn crate::UiHost>,
         id: &WindowId,
-        window: &Window,
+        window: &mut Window,
         cx: &mut App,
     ) -> Option<Self> {
         if !host.tracks_page_slots() {
@@ -48,6 +50,15 @@ impl PageSlots {
         let taken = slots.clone();
         let window_id = window.window_handle().window_id();
         OPEN_SLOTS.with_borrow_mut(|open| open.insert(window_id, Rc::clone(&slots.0)));
+        super::page_cuts::begin(id, window);
+        if window.frame_on_screen().is_some() {
+            let drawn = Rc::clone(&slots.0);
+            super::page_cuts::hold_while_closing(host, id, window, move || {
+                let measured = drawn.borrow();
+                let holes = holes_by_tab(&measured.frames, &measured.holes);
+                (measured.frames.clone(), holes)
+            });
+        }
         let host = Arc::clone(host);
         let id = id.clone();
         window.defer(cx, move |window, _| {
@@ -64,7 +75,7 @@ impl PageSlots {
             if window.shades_foreign_windows() {
                 window.set_foreign_window_shades(page_shades(&measured));
             }
-            host.page_slots(id, measured.frames, holes);
+            super::page_cuts::send(&host, id, measured.frames, holes, window);
         });
         Some(slots)
     }
@@ -75,13 +86,38 @@ impl PageSlots {
     }
 
     pub(crate) fn measure(&self, tab: &TabId) -> impl IntoElement {
+        self.measure_shaped(tab, gpui::Corners::default())
+    }
+
+    pub(crate) fn measure_shaped(
+        &self,
+        tab: &TabId,
+        corners: gpui::Corners<Pixels>,
+    ) -> impl IntoElement {
         let measured = Rc::clone(&self.0);
         let tab = tab.clone();
         canvas(
             move |bounds, window, _| {
                 let bounds = window.visible_native_view_bounds(bounds);
                 if let Some(frame) = device_frame(bounds, window.scale_factor()) {
-                    measured.borrow_mut().frames.push((tab, frame));
+                    let radii = [
+                        corners.top_left,
+                        corners.top_right,
+                        corners.bottom_right,
+                        corners.bottom_left,
+                    ]
+                    .map(|r| {
+                        hole_radius(
+                            f32::from(r),
+                            1.0,
+                            window.paint_scale(),
+                            window.scale_factor(),
+                        )
+                    });
+                    measured
+                        .borrow_mut()
+                        .frames
+                        .push((tab, PageSlot { frame, radii }));
                 }
             },
             |_, (), _, _| {},
@@ -91,23 +127,12 @@ impl PageSlots {
     }
 }
 
-fn holes_by_tab(frames: &[(TabId, Rect)], holes: &[(usize, PageHole)]) -> Vec<(TabId, PageHole)> {
-    holes
-        .iter()
-        .flat_map(|(below, hole)| {
-            frames
-                .iter()
-                .take(*below)
-                .map(move |(tab, _)| (tab.clone(), *hole))
-        })
-        .collect()
-}
-
 fn page_shades(measured: &Measured) -> Vec<ForeignWindowShade> {
     let device = |value: f64| DevicePixels(value.round() as i32);
     let mut shades: Vec<ForeignWindowShade> = Vec::new();
     for (below, opacity) in &measured.shades {
-        for (tab, frame) in measured.frames.iter().take(*below) {
+        for (tab, slot) in measured.frames.iter().take(*below) {
+            let frame = slot.frame;
             let id = shade_id(tab);
             let bounds = Bounds {
                 origin: gpui::point(device(frame.x), device(frame.y)),
@@ -126,13 +151,6 @@ fn page_shades(measured: &Measured) -> Vec<ForeignWindowShade> {
     shades
 }
 
-fn shade_id(tab: &TabId) -> u64 {
-    use std::hash::{Hash, Hasher};
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    tab.hash(&mut hasher);
-    hasher.finish()
-}
-
 pub fn page_shade(opacity: f32) -> impl IntoElement {
     let pane = crate::window::panes::drawing_pane();
     let parts = crate::window::parts::enclosing_parts();
@@ -141,6 +159,7 @@ pub fn page_shade(opacity: f32) -> impl IntoElement {
             if opacity.is_nan() || opacity <= 0.0 {
                 return;
             }
+            super::page_cuts::draw_with_the_window(window, pane, &parts);
             let window_id = window.window_handle().window_id();
             let Some(measured) = OPEN_SLOTS.with_borrow(|open| open.get(&window_id).cloned())
             else {
@@ -206,13 +225,14 @@ fn record_drawn_hole(
     pane: Option<gpui::EntityId>,
     parts: &[gpui::EntityId],
 ) {
+    if !has_area(bounds) {
+        return;
+    }
+    super::page_cuts::draw_with_the_window(window, pane, parts);
     let window_id = window.window_handle().window_id();
     let Some(measured) = OPEN_SLOTS.with_borrow(|open| open.get(&window_id).cloned()) else {
         return;
     };
-    if !has_area(bounds) {
-        return;
-    }
     let drawn = window.insert_hitbox(bounds, gpui::HitboxBehavior::Normal);
     let visible = drawn.bounds.intersect(&drawn.content_mask.bounds);
     let scale = window.scale_factor();
@@ -578,6 +598,7 @@ impl gpui::Element for PageHoleCover {
             open.get(&window_id)
                 .map(|measured| measured.borrow().frames.len())
         });
+        super::page_cuts::draw_with_the_window(window, self.pane, &self.parts);
         if self.below.is_some() {
             let pane = self.pane;
             let parts = self.parts.clone();
@@ -801,41 +822,23 @@ fn device_frame(bounds: Bounds<Pixels>, scale: f32) -> Option<Rect> {
     (frame.is_valid() && frame.width > 0.0 && frame.height > 0.0).then_some(frame)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct SlotCorners {
-    pub top: f32,
-    pub bottom: f32,
-}
-
-impl SlotCorners {
-    pub fn native(&self) -> gpui::Corners<gpui::Pixels> {
-        gpui::Corners {
-            top_left: px(self.top),
-            top_right: px(self.top),
-            bottom_right: px(self.bottom),
-            bottom_left: px(self.bottom),
-        }
-    }
-}
-
-pub fn placeholder(c: &Chrome, tab: &Tab, corners: SlotCorners) -> AnyElement {
+pub fn placeholder(c: &Chrome, tab: &Tab, corners: gpui::Corners<f32>) -> AnyElement {
     let p: &Palette = c.p;
-    let url = SharedString::from(display_url(&tab.url));
     let loading = tab.live.loading;
-    div()
+    let card = div()
         .id(SharedString::from(format!("web-placeholder:{}", tab.id)))
         .debug_selector(|| "web-placeholder".into())
         .size_full()
         .relative()
-        .rounded_t(px(corners.top))
-        .rounded_b(px(corners.bottom))
+        .round_each(corners)
+        .continuous_corners()
         .bg(p.card)
         .overflow_hidden()
         .flex()
         .flex_col()
         .items_center()
         .justify_center()
-        .gap(px(10.))
+        .gap(px(space::ML))
         .when(loading, |this| {
             this.child(
                 div()
@@ -849,11 +852,10 @@ pub fn placeholder(c: &Chrome, tab: &Tab, corners: SlotCorners) -> AnyElement {
         })
         .child(render_favicon(&c.favicon(tab), 32., p))
         .child(
-            div()
+            crate::primitives::tokens::typography::TextRole::Title
+                .apply(div())
                 .max_w(px(520.))
-                .px(px(24.))
-                .text_size(px(crate::primitives::tokens::type_size::title()))
-                .font_weight(FontWeight::SEMIBOLD)
+                .px(px(space::XXXL))
                 .text_color(p.text)
                 .truncate()
                 .child(tab_title(tab)),
@@ -861,14 +863,19 @@ pub fn placeholder(c: &Chrome, tab: &Tab, corners: SlotCorners) -> AnyElement {
         .child(
             div()
                 .max_w(px(520.))
-                .px(px(24.))
+                .px(px(space::XXXL))
                 .text_size(px(crate::primitives::tokens::type_size::small()))
                 .text_color(p.text_tertiary)
                 .truncate()
-                .child(url),
+                .child(SharedString::from(display_url(&tab.url))),
         )
         .when(loading, |this| this.child(spinner(14., p.text_secondary)))
-        .into_any_element()
+        .into_any_element();
+    if loading && (corners.top_left > 0.0 || corners.top_right > 0.0) {
+        crate::primitives::plugin_surface::rounded_clip_frame(corners, card)
+    } else {
+        card
+    }
 }
 
 pub fn docked_corners(
@@ -922,19 +929,13 @@ pub(crate) fn web_slot(
     page: Option<NativeView>,
     devtools: Option<NativeView>,
     devtools_layout: Option<ardia_engine::DevToolsLayout>,
-    corners: SlotCorners,
+    corners: gpui::Corners<f32>,
     slots: Option<&PageSlots>,
 ) -> AnyElement {
     if let Some(internal) = crate::pages::InternalPage::of(&tab.url)
         .and_then(|internal| crate::pages::internal_page(c, tab, &internal))
     {
-        return div()
-            .size_full()
-            .rounded_t(px(corners.top))
-            .rounded_b(px(corners.bottom))
-            .overflow_hidden()
-            .child(internal)
-            .into_any_element();
+        return crate::primitives::plugin_surface::rounded_clip_frame(corners, internal);
     }
     let Some(page) = page else {
         let page = placeholder(c, tab, corners);
@@ -943,28 +944,26 @@ pub(crate) fn web_slot(
                 .size_full()
                 .relative()
                 .child(page)
-                .child(slots.measure(&tab.id))
+                .child(slots.measure_shaped(&tab.id, corners.map(|r| px(*r))))
                 .into_any_element()
         } else {
             page
         };
     };
+    let frame = div().size_full().round_each(corners).overflow_hidden();
     if let (Some(devtools), Some(layout)) = (&devtools, devtools_layout)
         && layout.devtools.width > 0.0
         && layout.devtools.height > 0.0
     {
         let dt = layout.devtools;
         let pg = layout.page;
-        return div()
-            .size_full()
+        return frame
             .relative()
-            .rounded_t(px(corners.top))
-            .rounded_b(px(corners.bottom))
-            .overflow_hidden()
             .child(
                 div()
                     .id(SharedString::from(format!("devtools-pane:{}", tab.id)))
                     .debug_selector(|| "devtools-pane".into())
+                    .key_context(crate::keybindings::DEVTOOLS_CONTEXT)
                     .absolute()
                     .left(gpui::px(dt.x as f32))
                     .top(gpui::px(dt.y as f32))
@@ -986,12 +985,8 @@ pub(crate) fn web_slot(
             )
             .into_any_element();
     }
-    div()
-        .size_full()
+    frame
         .flex()
-        .rounded_t(px(corners.top))
-        .rounded_b(px(corners.bottom))
-        .overflow_hidden()
         .child(
             div()
                 .flex_1()
@@ -1005,6 +1000,7 @@ pub(crate) fn web_slot(
             this.child(
                 div()
                     .flex_none()
+                    .key_context(crate::keybindings::DEVTOOLS_CONTEXT)
                     .w(relative(DOCKED_DEVTOOLS_SHARE))
                     .h_full()
                     .border_l(px(1.))
@@ -1074,16 +1070,15 @@ mod tests {
         );
         browser
             .handle
-            .update(cx, |view, _, _| view.dock.snap(0.0))
+            .update(cx, |view, _, _| view.snap_dock(0.0))
             .unwrap();
         let closed = frames(cx);
         assert!(closed[0].1.width > open[0].1.width);
         browser.act(
             cx,
-            Action::UpdateSettings {
-                patch: ardia_state::settings::SettingsPatch::new().set("autoHideTabs", true),
-                from_sync: false,
-            },
+            crate::settings::panes::update_settings(
+                ardia_state::settings::SettingsPatch::new().set("autoHideTabs", true),
+            ),
         );
         let auto_hidden = frames(cx);
         browser.act(
@@ -1113,7 +1108,7 @@ mod tests {
         );
         browser
             .handle
-            .update(cx, |view, _, _| view.dock.snap(view.dock.target()))
+            .update(cx, |view, _, _| view.snap_dock(view.dock.target()))
             .expect("the window is open");
         let top = frames(cx);
         assert_ne!(top, resized);
@@ -1268,9 +1263,15 @@ mod tests {
     fn a_shade_darkens_only_the_pages_drawn_beneath_it() {
         let measured = Measured {
             frames: vec![
-                (TabId::new("main"), Rect::new(0.0, 0.0, 400.0, 600.0)),
-                (TabId::new("side"), Rect::new(400.4, 0.0, 400.0, 600.0)),
-                (TabId::new("peek"), Rect::new(100.0, 120.0, 600.0, 400.0)),
+                (TabId::new("main"), Rect::new(0.0, 0.0, 400.0, 600.0).into()),
+                (
+                    TabId::new("side"),
+                    Rect::new(400.4, 0.0, 400.0, 600.0).into(),
+                ),
+                (
+                    TabId::new("peek"),
+                    Rect::new(100.0, 120.0, 600.0, 400.0).into(),
+                ),
             ],
             shades: vec![(2, 0.25), (1, 0.45)],
             ..Default::default()
@@ -1301,7 +1302,7 @@ mod tests {
     #[test]
     fn nothing_is_shaded_without_a_scrim() {
         let measured = Measured {
-            frames: vec![(TabId::new("main"), Rect::new(0.0, 0.0, 400.0, 600.0))],
+            frames: vec![(TabId::new("main"), Rect::new(0.0, 0.0, 400.0, 600.0).into())],
             ..Default::default()
         };
         assert!(page_shades(&measured).is_empty());
@@ -1312,8 +1313,8 @@ mod tests {
         let main = TabId::new("main");
         let peek = TabId::new("peek");
         let frames = [
-            (main.clone(), Rect::new(0.0, 0.0, 800.0, 600.0)),
-            (peek.clone(), Rect::new(100.0, 80.0, 600.0, 440.0)),
+            (main.clone(), Rect::new(0.0, 0.0, 800.0, 600.0).into()),
+            (peek.clone(), Rect::new(100.0, 80.0, 600.0, 440.0).into()),
         ];
         let scrim = PageHole::new(Rect::new(0.0, 0.0, 800.0, 600.0), 12.0);
         let menu = PageHole::new(Rect::new(300.0, 200.0, 200.0, 300.0), 10.0);
@@ -1439,12 +1440,7 @@ mod tests {
             .p;
             let case = self.case;
             let shell = match case.shell {
-                ProbeShell::Popover => crate::primitives::controls::glass_panel(
-                    "bordered-panel",
-                    false,
-                    10.0,
-                    &palette,
-                ),
+                ProbeShell::Popover => palette.solid_panel("bordered-panel", 10.0),
                 ProbeShell::AsymmetricBorder => page_hole_shell(
                     div()
                         .id("bordered-panel")
@@ -2165,6 +2161,60 @@ mod tests {
         })
     }
 
+    type PaneBody = fn(
+        &crate::window::chrome::Chrome,
+        &CardSpec,
+        &mut Window,
+        &mut gpui::App,
+    ) -> gpui::AnyElement;
+
+    #[derive(Clone, Copy)]
+    struct Growing {
+        height: f32,
+        pane: Option<gpui::EntityId>,
+        part: Option<gpui::EntityId>,
+    }
+
+    const UNGROWN: Growing = Growing {
+        height: 20.0,
+        pane: None,
+        part: None,
+    };
+
+    thread_local! {
+        static GROWING: std::cell::Cell<Growing> = const { std::cell::Cell::new(UNGROWN) };
+    }
+
+    fn part_above_a_row(
+        c: &crate::window::chrome::Chrome,
+        _: &CardSpec,
+        _: &mut Window,
+        _: &mut gpui::App,
+    ) -> gpui::AnyElement {
+        let pane = crate::window::panes::drawing_pane();
+        div()
+            .flex()
+            .flex_col()
+            .child(crate::window::parts::sidebar_part(
+                c,
+                "growing",
+                0,
+                false,
+                move |_| {
+                    let part = crate::window::parts::drawing_part();
+                    let height = GROWING.get().height;
+                    GROWING.set(Growing { height, pane, part });
+                    div().h(gpui::px(height)).into_any_element()
+                },
+            ))
+            .child(
+                div()
+                    .h(gpui::px(10.0))
+                    .debug_selector(|| "below-part".into()),
+            )
+            .into_any_element()
+    }
+
     impl gpui::Render for PanedHoleProbe {
         fn render(
             &mut self,
@@ -2175,6 +2225,7 @@ mod tests {
                 .expect("the mock host tracks page slots");
             let chrome = crate::window::chrome::Chrome {
                 drag_source: Default::default(),
+                memo: Default::default(),
                 state: &self.state,
                 window: &self.browser,
                 look: &self.look,
@@ -2197,9 +2248,12 @@ mod tests {
         }
     }
 
-    #[gpui::test]
-    fn a_deferred_hole_in_a_cached_pane_and_part_is_still_cut_on_the_next_frame(
+    fn open_paned_probe(
         cx: &mut gpui::TestAppContext,
+        body: PaneBody,
+    ) -> (
+        Arc<crate::mock::MockUiHost>,
+        gpui::WindowHandle<PanedHoleProbe>,
     ) {
         let browser =
             crate::tests::support::Browser::open_with(cx, |host| host.enable_page_slots());
@@ -2234,7 +2288,7 @@ mod tests {
             sections: Rc::new(crate::sidebar::model::Sections::default()),
             rename: cx.new(|cx| crate::primitives::text_input::TextInput::new("Name", cx)),
             emit: crate::msg::Emit::new(cx.weak_entity(), PanedHoleProbe::ignore),
-            pane: crate::window::panes::PaneSlot::new(card_in_a_part, cx),
+            pane: crate::window::panes::PaneSlot::new(body, cx),
         });
         let visual = gpui::VisualTestContext::from_window(probe.into(), cx);
         visual.simulate_resize(gpui::size(gpui::px(800.0), gpui::px(600.0)));
@@ -2246,6 +2300,58 @@ mod tests {
             })
             .expect("the probe is open");
         cx.run_until_parked();
+        (mock, probe)
+    }
+
+    #[gpui::test]
+    fn a_cached_part_that_outgrows_its_size_moves_the_row_below_it(cx: &mut gpui::TestAppContext) {
+        GROWING.set(UNGROWN);
+        let (_, probe) = open_paned_probe(cx, part_above_a_row);
+        let mut visual = gpui::VisualTestContext::from_window(probe.into(), cx);
+        let row_top = |visual: &mut gpui::VisualTestContext| {
+            visual.debug_bounds("below-part").expect("the row").top()
+        };
+        assert_eq!(row_top(&mut visual), gpui::px(20.0));
+        let drawn = GROWING.get();
+        GROWING.set(Growing {
+            height: 60.0,
+            ..drawn
+        });
+        visual.update(|_, cx| {
+            cx.notify(drawn.part.expect("drawn in a part"));
+            cx.notify(drawn.pane.expect("drawn in a pane"));
+        });
+        visual.run_until_parked();
+        visual.update(|window, cx| window.simulate_next_frame(cx));
+        visual.run_until_parked();
+        assert_eq!(row_top(&mut visual), gpui::px(60.0));
+    }
+
+    #[gpui::test]
+    fn a_cached_part_that_alone_changes_its_height_moves_the_row_below_it(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        GROWING.set(UNGROWN);
+        let (_, probe) = open_paned_probe(cx, part_above_a_row);
+        let mut visual = gpui::VisualTestContext::from_window(probe.into(), cx);
+        visual.run_until_parked();
+        for height in [60.0, 45.0, 20.0, 35.0, 0.0, 20.0] {
+            let drawn = GROWING.get();
+            GROWING.set(Growing { height, ..drawn });
+            visual.update(|_, cx| cx.notify(drawn.part.expect("drawn in a part")));
+            visual.run_until_parked();
+            visual.update(|window, cx| window.simulate_next_frame(cx));
+            visual.run_until_parked();
+            let below = visual.debug_bounds("below-part").expect("the row");
+            assert_eq!(below.top(), gpui::px(height));
+        }
+    }
+
+    #[gpui::test]
+    fn a_deferred_hole_in_a_cached_pane_and_part_is_still_cut_on_the_next_frame(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        let (mock, probe) = open_paned_probe(cx, card_in_a_part);
         let cut = |mock: &crate::mock::MockUiHost| {
             mock.measured_page_holes_for(&TabId::new("page"))
                 .iter()
@@ -2330,6 +2436,70 @@ mod tests {
             }),
             "the sheet's scrim covers {page:?}: {holes:?}"
         );
+    }
+
+    #[gpui::test]
+    fn a_question_and_a_sheet_keep_their_holes_however_the_window_behind_them_changes(
+        cx: &mut gpui::TestAppContext,
+    ) {
+        use crate::msg::Msg;
+        cx.update(crate::alert::install_prompt_builder);
+        let browser = slotted_browser(cx);
+        let page = browser.host.measured_page_slots()[0].1;
+        let bytes = std::cell::Cell::new(1.0);
+        let received = || {
+            bytes.set(bytes.get() * 2.0);
+            let row = serde_json::json!({
+                "id": "d1",
+                "url": "https://files.test/big.zip",
+                "filename": "big.zip",
+                "state": "downloading",
+                "received": bytes.get(),
+                "total": 1.0e6,
+            });
+            let download = Box::new(serde_json::from_value(row).expect("a download"));
+            ardia_state::Action::UpsertDownload { download }
+        };
+        browser.act(cx, received());
+        let covered = |cx: &mut gpui::TestAppContext, what: &str| {
+            for change in ["none", "progress", "itself", "woken", "progress", "woken"] {
+                match change {
+                    "itself" => browser.update(cx, |_, _, cx| cx.notify()),
+                    "woken" => {
+                        cx.update(|cx| crate::window::root_wake::wake(browser.window.as_str(), cx))
+                    }
+                    "progress" => browser.act(cx, received()),
+                    _ => {}
+                }
+                cx.run_until_parked();
+                let holes = browser.host.measured_page_holes();
+                assert!(
+                    holes.iter().any(|hole| {
+                        hole.frame.x <= page.x
+                            && hole.frame.y <= page.y
+                            && hole.frame.x + hole.frame.width >= page.x + page.width
+                            && hole.frame.y + hole.frame.height >= page.y + page.height
+                    }),
+                    "{what} is behind the page after a change ({change}): {holes:?}"
+                );
+            }
+        };
+        let answer = browser.update(cx, |_, window, cx| {
+            let answers = ["Close", "Cancel"];
+            window.prompt(gpui::PromptLevel::Info, "Close 2 tabs?", None, &answers, cx)
+        });
+        cx.run_until_parked();
+        covered(cx, "the question");
+        browser.keys(cx, "escape");
+        cx.run_until_parked();
+        drop(answer);
+        assert!(browser.host.measured_page_holes().is_empty(), "answered");
+        browser.update(cx, |view, window, cx| {
+            let create = crate::profiles::layer::PeopleMsg::CreateProfile;
+            view.handle(Msg::People(create), window, cx);
+        });
+        cx.run_until_parked();
+        covered(cx, "the sheet");
     }
 
     #[gpui::test]
@@ -2442,11 +2612,9 @@ mod tests {
         let browser = crate::tests::support::Browser::open(cx);
         browser.act(
             cx,
-            Action::UpdateSettings {
-                patch: ardia_state::settings::SettingsPatch::new()
-                    .set("tabSwitcherOrder", "inOrder"),
-                from_sync: false,
-            },
+            crate::settings::panes::update_settings(
+                ardia_state::settings::SettingsPatch::new().set("tabSwitcherOrder", "inOrder"),
+            ),
         );
         let first = browser.active();
         for i in 0..3 {

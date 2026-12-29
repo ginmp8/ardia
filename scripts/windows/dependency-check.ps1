@@ -9,7 +9,7 @@ $ErrorActionPreference = "Stop"
 
 $windowsShips = @(
   "advapi32.dll", "bcp47langs.dll", "bcp47mrm.dll", "bcrypt.dll", "bcryptprimitives.dll", "bthprops.cpl",
-  "cfgmgr32.dll", "chakra.dll", "combase.dll", "comctl32.dll", "comdlg32.dll", "coremessaging.dll", "credui.dll",
+  "cfgmgr32.dll", "chakra.dll", "cldapi.dll", "combase.dll", "comctl32.dll", "comdlg32.dll", "coremessaging.dll", "credui.dll",
   "crypt32.dll", "cryptui.dll", "d2d1.dll", "d3d11.dll", "d3d12.dll", "d3dcompiler_47.dll", "dbghelp.dll",
   "dcomp.dll", "dhcpcsvc.dll", "dwmapi.dll", "dwrite.dll", "dxcore.dll", "dxgi.dll", "elscore.dll", "esent.dll",
   "gdi32.dll", "hid.dll", "icu.dll", "icuin.dll", "icuuc.dll", "imm32.dll", "iphlpapi.dll", "kernel32.dll", "kernelbase.dll", "mf.dll",
@@ -36,6 +36,12 @@ if ($layoutProblems.Count) { exit 1 }
 
 $files = @(Get-PeFiles $root)
 if (-not $files.Count) { throw "'$App' holds no PE files" }
+$optional = @(Find-OptionalImports $root $files)
+foreach ($need in $optional) {
+  Write-Host "::error::$($need.By) can't start without $($need.Name), which older, N and slimmed-down Windows lack; load it where it is used (LoadLibraryExW, or delay-load it) and do without it when it is missing"
+}
+if ($optional.Count) { exit 1 }
+
 $unmet = @(Find-UnmetDependencies $root $windowsShips $files)
 $cpus = ($files | ForEach-Object { $_.Image.Cpu } | Group-Object | Sort-Object Count -Descending | ForEach-Object { "$($_.Count) $($_.Name)" }) -join ", "
 

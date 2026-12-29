@@ -5,17 +5,18 @@ use ardia_state::settings::SettingsPatch;
 use ardia_state::windows::WindowKind;
 use ardia_state::{Action, ProfileId};
 use gpui::{
-    AppContext as _, Bounds, Rgba, TestAppContext, VisualTestContext, WindowBackgroundAppearance,
-    WindowHandle, point, px,
+    Bounds, Rgba, TestAppContext, VisualTestContext, WindowBackgroundAppearance, WindowHandle,
+    point, px,
 };
 
-use super::support::Browser;
+use super::support::settings_window;
+use super::support::{Browser, InWindow, OpenWindow};
 use crate::little_ardia::LittleArdiaWindowView;
 use crate::mock::MockUiHost;
 use crate::settings::SettingsWindowView;
 use crate::window::backdrop::BackdropDriver;
 use crate::window::backdrop_fallback::FallbackBackdrop;
-use crate::{OpenWindowTarget, UiHost, open_little_ardia_window, open_settings_window};
+use crate::{OpenWindowTarget, UiHost, open_little_ardia_window};
 
 const GREEN: Rgba = Rgba {
     r: 0.239,
@@ -85,11 +86,10 @@ fn appearance(host: &MockUiHost, appearance: &str) {
 
 fn draw<V: 'static + gpui::Render>(handle: WindowHandle<V>, cx: &mut TestAppContext) {
     cx.run_until_parked();
-    cx.update_window(handle.into(), |_, window, cx| {
+    cx.in_window(handle.into(), |_, window, cx| {
         window.refresh();
         window.draw(cx).clear(cx);
-    })
-    .expect("the window is open");
+    });
     cx.run_until_parked();
 }
 
@@ -109,37 +109,35 @@ fn painted<V: 'static + gpui::Render>(
     driver: fn(&V) -> &BackdropDriver,
 ) -> Painted {
     draw(handle, cx);
-    handle
-        .update(cx, |view, window, _| {
-            let driver = driver(view);
-            let scene = window.rendered_scene().flatten_groups();
-            let lowest = scene
-                .quads
-                .iter()
-                .map(|quad| (quad.order, quad.bounds, false))
-                .chain(
-                    scene
-                        .polychrome_sprites
-                        .iter()
-                        .map(|sprite| (sprite.order, sprite.bounds, true)),
-                )
-                .min_by_key(|(order, _, _)| *order)
-                .map(|(_, bounds, image)| (bounds, image));
-            Painted {
-                backdrop: driver.fallback_backdrop(window),
-                image: driver.fallback_image().cloned(),
-                lowest,
-                images: scene
+    handle.with_view(cx, |view, window, _| {
+        let driver = driver(view);
+        let scene = window.rendered_scene().flatten_groups();
+        let lowest = scene
+            .quads
+            .iter()
+            .map(|quad| (quad.order, quad.bounds, false))
+            .chain(
+                scene
                     .polychrome_sprites
                     .iter()
-                    .map(|sprite| sprite.bounds)
-                    .collect(),
-                grain: driver.fallback_grain().map(|(key, _)| key),
-                frame: Bounds::new(point(px(0.0), px(0.0)), window.viewport_size()),
-                scale: window.scale_factor(),
-            }
-        })
-        .expect("the window is open")
+                    .map(|sprite| (sprite.order, sprite.bounds, true)),
+            )
+            .min_by_key(|(order, _, _)| *order)
+            .map(|(_, bounds, image)| (bounds, image));
+        Painted {
+            backdrop: driver.fallback_backdrop(window),
+            image: driver.fallback_image().cloned(),
+            lowest,
+            images: scene
+                .polychrome_sprites
+                .iter()
+                .map(|sprite| sprite.bounds)
+                .collect(),
+            grain: driver.fallback_grain().map(|(key, _)| key),
+            frame: Bounds::new(point(px(0.0), px(0.0)), window.viewport_size()),
+            scale: window.scale_factor(),
+        }
+    })
 }
 
 fn near(a: Bounds<gpui::ScaledPixels>, b: Bounds<gpui::ScaledPixels>) -> bool {
@@ -260,9 +258,7 @@ fn little_ardia(
         .expect("little ardia opens")
         .downcast::<LittleArdiaWindowView>()
         .expect("a little ardia window");
-    handle
-        .update(cx, |_, window, _| window.activate_window())
-        .expect("open");
+    handle.with_view(cx, |_, window, _| window.activate_window());
     cx.run_until_parked();
     handle
 }
@@ -277,14 +273,8 @@ fn settings(
         .expect("a main window");
     prepare(&host);
     let shared: Arc<dyn UiHost> = host;
-    let handle = cx
-        .update(|cx| open_settings_window(shared, cx))
-        .expect("settings open")
-        .downcast::<SettingsWindowView>()
-        .expect("a settings window");
-    handle
-        .update(cx, |_, window, _| window.activate_window())
-        .expect("open");
+    let handle = settings_window(cx, shared);
+    handle.with_view(cx, |_, window, _| window.activate_window());
     cx.run_until_parked();
     handle
 }
@@ -314,13 +304,22 @@ fn chrome_windows_ask_for_glass_only_where_the_platform_draws_it() {
         resizable: true,
         deep_color: false,
     });
-    let expected = if cfg!(target_os = "macos") {
-        WindowBackgroundAppearance::LiquidGlass
-    } else {
-        WindowBackgroundAppearance::Opaque
-    };
+    let expected =
+        crate::platform::chrome_background_for(ardia_state::platform::Platform::current());
     assert_eq!(options.window_background, expected);
     assert_eq!(crate::window::chrome_background(), expected);
+    assert_eq!(
+        crate::platform::chrome_background_for(ardia_state::platform::Platform::Mac),
+        WindowBackgroundAppearance::LiquidGlass
+    );
+    assert_eq!(
+        crate::platform::chrome_background_for(ardia_state::platform::Platform::Windows),
+        WindowBackgroundAppearance::Opaque
+    );
+    assert_eq!(
+        crate::platform::chrome_background_for(ardia_state::platform::Platform::Linux),
+        WindowBackgroundAppearance::Opaque
+    );
 }
 
 #[gpui::test]
@@ -382,7 +381,7 @@ fn a_themed_space_paints_its_gradient_behind_the_chrome(cx: &mut TestAppContext)
 #[gpui::test]
 fn an_inactive_browser_window_keeps_its_opaque_backdrop(cx: &mut TestAppContext) {
     let browser = Browser::open(cx);
-    VisualTestContext::from_window(browser.handle.into(), cx).deactivate_window();
+    browser.visual(cx).deactivate_window();
     let painted = painted(browser.handle, cx, browser_driver);
     let backdrop = assert_fallback_under_everything(&painted, "an inactive browser window");
     assert!(
@@ -394,7 +393,7 @@ fn an_inactive_browser_window_keeps_its_opaque_backdrop(cx: &mut TestAppContext)
 #[gpui::test]
 fn a_browser_window_with_native_materials_paints_no_fallback(cx: &mut TestAppContext) {
     let browser = Browser::open_with(cx, |host| green_space(host, "dark"));
-    VisualTestContext::from_window(browser.handle.into(), cx).set_composites_visual_effects(true);
+    browser.visual(cx).set_composites_visual_effects(true);
     let painted = painted(browser.handle, cx, browser_driver);
     assert_no_fallback(&painted, "a browser window on macOS");
 }
@@ -498,7 +497,7 @@ fn a_theme_without_grain_paints_no_grain(cx: &mut TestAppContext) {
 #[gpui::test]
 fn a_grainy_window_with_native_materials_leaves_the_grain_to_them(cx: &mut TestAppContext) {
     let browser = Browser::open_with(cx, |host| grainy_green_space(host, "dark", 0.8));
-    VisualTestContext::from_window(browser.handle.into(), cx).set_composites_visual_effects(true);
+    browser.visual(cx).set_composites_visual_effects(true);
     let painted = painted(browser.handle, cx, browser_driver);
     assert_no_fallback(&painted, "a grainy browser window on macOS");
     assert!(painted.grain.is_none());
@@ -513,6 +512,7 @@ struct PanelScene {
     image: Option<Arc<gpui::RenderImage>>,
     grain: Option<crate::window::backdrop_fallback::GrainKey>,
     window_raster: Option<gpui::PolychromeSprite>,
+    window_grain: Vec<gpui::PolychromeSprite>,
     sprites: Vec<gpui::PolychromeSprite>,
     fill_order: Option<u32>,
     opaque_quads: Vec<(u32, Bounds<gpui::ScaledPixels>)>,
@@ -529,6 +529,32 @@ fn area(bounds: Bounds<gpui::ScaledPixels>) -> f32 {
     bounds.size.width.0.max(0.0) * bounds.size.height.0.max(0.0)
 }
 
+fn window_grain(
+    sprites: &[gpui::PolychromeSprite],
+    grain: Option<crate::window::backdrop_fallback::GrainKey>,
+    full: Bounds<gpui::ScaledPixels>,
+) -> Vec<gpui::PolychromeSprite> {
+    let side = grain.map(|key| key.side as f32).unwrap_or(0.0);
+    let corner = Bounds::new(
+        full.origin,
+        gpui::size(
+            gpui::ScaledPixels(side.min(full.size.width.0)),
+            gpui::ScaledPixels(side.min(full.size.height.0)),
+        ),
+    );
+    let Some(first) = sprites
+        .iter()
+        .find(|sprite| near(sprite.bounds, corner) && !near(sprite.bounds, full))
+    else {
+        return Vec::new();
+    };
+    sprites
+        .iter()
+        .filter(|sprite| sprite.tile.tile_id == first.tile.tile_id && sprite.order <= first.order)
+        .cloned()
+        .collect()
+}
+
 fn panel_scene(browser: &Browser, cx: &mut TestAppContext, selector: &'static str) -> PanelScene {
     draw(browser.handle, cx);
     let panel = browser
@@ -536,76 +562,70 @@ fn panel_scene(browser: &Browser, cx: &mut TestAppContext, selector: &'static st
         .unwrap_or_else(|| panic!("the {selector} is shown"));
     let radius = browser.view(cx, |view| {
         view.chrome_layout()
-            .map(|layout| layout.frame.peek.radius)
+            .map(|layout| layout.frame.radius)
             .unwrap_or_default()
     });
-    browser
-        .handle
-        .update(cx, |view, window, _| {
-            let scale = window.scale_factor();
-            let panel = panel.scale(scale);
-            let full = Bounds::new(point(px(0.0), px(0.0)), window.viewport_size()).scale(scale);
-            let scene = window.rendered_scene().flatten_groups();
-            let window_raster = scene
+    browser.update(cx, |view, window, _| {
+        let scale = window.scale_factor();
+        let panel = panel.scale(scale);
+        let full = Bounds::new(point(px(0.0), px(0.0)), window.viewport_size()).scale(scale);
+        let scene = window.rendered_scene().flatten_groups();
+        let window_raster = scene
+            .polychrome_sprites
+            .iter()
+            .find(|sprite| near(sprite.bounds, full))
+            .cloned();
+        let grain = view.backdrop().fallback_grain().map(|(key, _)| key);
+        let window_grain = window_grain(&scene.polychrome_sprites, grain, full);
+        let fill_order = scene
+            .quads
+            .iter()
+            .filter(|quad| near(quad.bounds, panel) && !quad.background.is_transparent())
+            .map(|quad| quad.order)
+            .max();
+        let opaque_quads = scene
+            .quads
+            .iter()
+            .filter(|quad| {
+                quad.background
+                    .as_solid()
+                    .is_some_and(|solid| solid.a >= 0.99)
+            })
+            .map(|quad| (quad.order, quad.bounds))
+            .collect();
+        PanelScene {
+            panel,
+            window_frame: full,
+            radius,
+            scale,
+            backdrop: view.backdrop().fallback_backdrop(window),
+            image: view.backdrop().fallback_image().cloned(),
+            grain,
+            window_raster,
+            window_grain,
+            sprites: scene
                 .polychrome_sprites
                 .iter()
-                .find(|sprite| near(sprite.bounds, full))
-                .cloned();
-            let fill_order = scene
-                .quads
-                .iter()
-                .filter(|quad| near(quad.bounds, panel) && !quad.background.is_transparent())
-                .map(|quad| quad.order)
-                .max();
-            let opaque_quads = scene
-                .quads
-                .iter()
-                .filter(|quad| {
-                    quad.background
-                        .as_solid()
-                        .is_some_and(|solid| solid.a >= 0.99)
-                })
-                .map(|quad| (quad.order, quad.bounds))
-                .collect();
-            PanelScene {
-                panel,
-                window_frame: full,
-                radius,
-                scale,
-                backdrop: view.backdrop().fallback_backdrop(window),
-                image: view.backdrop().fallback_image().cloned(),
-                grain: view.backdrop().fallback_grain().map(|(key, _)| key),
-                window_raster,
-                sprites: scene
-                    .polychrome_sprites
-                    .iter()
-                    .filter(|sprite| inside(panel, sprite.bounds))
-                    .cloned()
-                    .collect(),
-                fill_order,
-                opaque_quads,
-            }
-        })
-        .expect("the window is open")
+                .filter(|sprite| inside(panel, sprite.bounds))
+                .cloned()
+                .collect(),
+            fill_order,
+            opaque_quads,
+        }
+    })
 }
 
 fn open_floating_sidebar(browser: &Browser, cx: &mut TestAppContext) {
-    let visual = VisualTestContext::from_window(browser.handle.into(), cx);
+    let visual = browser.visual(cx);
     visual.simulate_resize(gpui::size(px(1150.0), px(820.0)));
     browser.keys(cx, "cmd-s");
-    browser
-        .handle
-        .update(cx, |view, _, _| view.dock.snap(0.0))
-        .expect("open");
+    browser.update(cx, |view, _, _| view.snap_dock(0.0));
     browser.redraw(cx);
-    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
+    let mut visual = browser.visual(cx);
     visual.simulate_mouse_move(point(px(300.), px(400.)), None, gpui::Modifiers::none());
     visual.simulate_mouse_move(point(px(1.), px(400.)), None, gpui::Modifiers::none());
     visual.run_until_parked();
-    browser
-        .handle
-        .update(cx, |view, _, _| view.peek.snap(1.0))
-        .expect("open");
+    browser.update(cx, |view, _, _| view.peek.snap(1.0));
     browser.redraw(cx);
 }
 
@@ -613,17 +633,7 @@ fn grain_sprites<'a>(
     scene: &'a PanelScene,
     over: &gpui::PolychromeSprite,
 ) -> Vec<&'a gpui::PolychromeSprite> {
-    let side = scene.grain.map(|key| key.side as f32).unwrap_or(0.0);
-    let whole = |sprite: &gpui::PolychromeSprite| {
-        (sprite.bounds.size.width.0 - side).abs() < 0.5
-            && (sprite.bounds.size.height.0 - side).abs() < 0.5
-    };
-    let Some(grain) = scene
-        .sprites
-        .iter()
-        .find(|sprite| whole(sprite))
-        .map(|sprite| sprite.tile.tile_id)
-    else {
+    let Some(grain) = scene.window_grain.first().map(|sprite| sprite.tile.tile_id) else {
         return Vec::new();
     };
     scene
@@ -756,9 +766,10 @@ fn the_floating_sidebar_paints_the_theme_gradient_and_grain_without_native_mater
                 "the {appearance} grain shows at {opacity}, not {}",
                 tile.opacity
             );
+            let half = key.side as f32 / 2.0;
             assert!(
-                tile.bounds.size.width.0 >= (key.side as f32) / 2.0 - 0.5
-                    && tile.bounds.size.height.0 >= (key.side as f32) / 2.0 - 0.5,
+                tile.bounds.size.width.0 >= half.min(scene.panel.size.width.0) - 0.5
+                    && tile.bounds.size.height.0 >= half.min(scene.panel.size.height.0) - 0.5,
                 "no {appearance} grain sliver is narrower than half a tile, so the corners stay round: {:?}",
                 tile.bounds
             );
@@ -828,9 +839,56 @@ fn the_floating_sidebar_scales_its_fallback_corner_radius_with_interface_scale(
 }
 
 #[gpui::test]
+fn a_rounded_frameless_sidebar_paints_square_corners_at_the_window_edge(cx: &mut TestAppContext) {
+    let browser = Browser::open_with(cx, |host| {
+        grainy_gradient_space(host, "light", 0.8);
+        host.dispatch(Action::UpdateSettings {
+            patch: SettingsPatch::new()
+                .set("pageFrame", 0)
+                .set("roundedCorners", true),
+            from_sync: false,
+        });
+    });
+    open_floating_sidebar(&browser, cx);
+    let scene = panel_scene(&browser, cx, "peek-sidebar");
+    assert_eq!(scene.panel.origin.x.0, 0.0, "flush with the window");
+    let raster = scene
+        .window_raster
+        .expect("the window paints its theme raster");
+    let gradient = browser.update(cx, |_, window, _| {
+        window
+            .rendered_scene()
+            .flatten_groups()
+            .polychrome_sprites
+            .iter()
+            .find(|sprite| {
+                sprite.tile.tile_id == raster.tile.tile_id && sprite.order > raster.order
+            })
+            .cloned()
+            .expect("the floating sidebar paints the theme gradient")
+    });
+    assert!(gradient.bounds.origin.x.0 <= 0.0);
+    assert!((gradient.bounds.right().0 - scene.panel.right().0).abs() < 0.5);
+    let corners = gradient.corner_radii;
+    let rounded = browser.view(cx, |view| {
+        view.chrome_layout().expect("laid out").frame.card_radius
+    }) * scene.scale;
+    assert!(rounded > 0.0);
+    assert_eq!(
+        (corners.top_left.0, corners.bottom_left.0),
+        (0.0, 0.0),
+        "a curve at the window's edge would show the page through it"
+    );
+    assert_eq!(
+        (corners.top_right.0, corners.bottom_right.0),
+        (rounded, rounded)
+    );
+}
+
+#[gpui::test]
 fn the_floating_sidebar_leaves_the_theme_to_native_materials(cx: &mut TestAppContext) {
     let browser = Browser::open_with(cx, |host| grainy_green_space(host, "dark", 0.8));
-    VisualTestContext::from_window(browser.handle.into(), cx).set_composites_visual_effects(true);
+    browser.visual(cx).set_composites_visual_effects(true);
     open_floating_sidebar(&browser, cx);
     let scene = panel_scene(&browser, cx, "peek-sidebar");
     assert!(scene.backdrop.is_none());
@@ -850,18 +908,21 @@ fn the_docked_sidebar_shows_the_window_grain_without_native_materials(cx: &mut T
         let browser = Browser::open_with(cx, |host| grainy_green_space(host, appearance, 0.8));
         let scene = panel_scene(&browser, cx, "sidebar");
         assert!(scene.backdrop.is_some(), "{appearance}");
-        let key = scene
-            .grain
-            .unwrap_or_else(|| panic!("a {appearance} grainy window rasterizes its grain"));
-        let side = key.side as f32;
+        assert!(scene.grain.is_some(), "{appearance}");
         let tiles: Vec<_> = scene
-            .sprites
+            .window_grain
             .iter()
-            .filter(|sprite| {
-                (sprite.bounds.size.width.0 - side).abs() < 0.5
-                    && (sprite.bounds.size.height.0 - side).abs() < 0.5
-            })
+            .filter(|sprite| area(sprite.bounds.intersect(&scene.panel)) > 0.0)
             .collect();
+        let covered: f32 = tiles
+            .iter()
+            .map(|sprite| area(sprite.bounds.intersect(&scene.panel)))
+            .sum();
+        assert!(
+            covered >= area(scene.panel) * 0.99,
+            "the window's grain lies under the whole {appearance} docked sidebar: {covered} of {}",
+            area(scene.panel)
+        );
         assert!(
             !tiles.is_empty(),
             "the {appearance} docked sidebar sits over the window's grain"
@@ -885,7 +946,7 @@ fn the_docked_sidebar_shows_the_window_grain_without_native_materials(cx: &mut T
 fn show_hover_card(browser: &Browser, cx: &mut TestAppContext) {
     let tab = browser.new_tab(cx, "https://example.org/");
     let row = super::support::tab_row(browser, cx, &tab);
-    let mut visual = VisualTestContext::from_window(browser.handle.into(), cx);
+    let mut visual = browser.visual(cx);
     visual.simulate_mouse_move(row.center(), None, gpui::Modifiers::none());
     visual.simulate_mouse_move(
         row.center() + point(px(2.), px(0.)),

@@ -54,10 +54,12 @@ struct ArchiveView: View {
           }
 
         }
-        .confirmationDialog("Delete All Archived Tabs?", isPresented: $confirmingDeleteAll, titleVisibility: .visible) {
-          Button("Delete All", role: .destructive, action: deleteAll)
-        } message: {
-          Text("This can’t be undone.")
+        .asks {
+          $0.confirmationDialog("Delete All Archived Tabs?", isPresented: $confirmingDeleteAll, titleVisibility: .visible) {
+            Button("Delete All", role: .destructive, action: deleteAll)
+          } message: {
+            Text("This can’t be undone.")
+          }
         }
     }
     .presentationDetents(items?.isEmpty == true && query.isEmpty ? [.medium] : [.large])
@@ -136,7 +138,7 @@ struct ArchiveRow: View {
         Text(tab.host.isEmpty ? tab.url : tab.host)
       }
     }
-    .tint(.primary)
+    .buttonStyle(.ardiaRow)
     .accessibilityHint("Reopens the tab.")
     .linkMenu(title: tab.displayTitle, url: tab.url, host: tab.host, open: onOpen) {
       Divider()
@@ -148,7 +150,7 @@ struct ArchiveRow: View {
 enum LibraryPasteboard {
   static func copy(_ url: String, app: AppModel) {
     guard let link = URL(string: url) else { return }
-    UIPasteboard.general.url = link
+    LinkPasteboard.copy(app.core.cleanLink(link), isPrivate: false)
     app.toasts.show(.copiedLink())
   }
 }

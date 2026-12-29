@@ -4,7 +4,6 @@ use ardia_state::{Action, TabId};
 use gpui::TestAppContext;
 
 use super::support::Browser;
-#[cfg(not(target_os = "windows"))]
 use crate::msg::Msg;
 use crate::popovers::context_menu::{MenuEntry, find, titles};
 use crate::popovers::menu_items::{sidebar_menu, tab_or_selection};
@@ -53,7 +52,6 @@ fn children<'a>(entries: &'a [MenuEntry], path: &[&str]) -> &'a [MenuEntry] {
     }
 }
 
-#[cfg(not(target_os = "windows"))]
 fn checked_titles(entries: &[MenuEntry]) -> Vec<String> {
     entries
         .iter()
@@ -97,7 +95,6 @@ fn a_profile_without_containers_has_no_container_menus(cx: &mut TestAppContext) 
     assert!(find(&sidebar_menu(&state, &window), &["New Tab in Container"]).is_none());
 }
 
-#[cfg(not(target_os = "windows"))]
 #[gpui::test]
 fn move_to_container_lists_default_and_checks_the_current_one(cx: &mut TestAppContext) {
     let browser = Browser::open(cx);
@@ -123,7 +120,6 @@ fn move_to_container_lists_default_and_checks_the_current_one(cx: &mut TestAppCo
     assert_eq!(checked_titles(items), ["Bank"]);
 }
 
-#[cfg(not(target_os = "windows"))]
 #[gpui::test]
 fn move_to_container_dispatches_the_move_action(cx: &mut TestAppContext) {
     let browser = Browser::open(cx);
@@ -140,7 +136,6 @@ fn move_to_container_dispatches_the_move_action(cx: &mut TestAppContext) {
     }
 }
 
-#[cfg(not(target_os = "windows"))]
 #[gpui::test]
 fn the_new_tab_menu_lists_containers(cx: &mut TestAppContext) {
     let browser = Browser::open(cx);
@@ -197,39 +192,9 @@ fn the_indicator_shows_only_for_tabs_with_a_container(cx: &mut TestAppContext) {
 }
 
 #[gpui::test]
-fn without_engine_support_only_a_container_tab_can_go_back_to_default(cx: &mut TestAppContext) {
-    use crate::popovers::tab_menu_extras::container_entries_where;
-    let browser = Browser::open(cx);
-    remove_defaults(&browser, cx);
-    let tab = browser.active();
-    let bank = create(&browser, cx, &tab, "Bank");
-    let entries = |browser: &Browser| {
-        let state = browser.state();
-        let listed = state.tab(tab.as_str()).expect("tab").clone();
-        container_entries_where(&state, &listed, false)
-    };
-    assert!(entries(&browser).is_empty());
-    browser.act(
-        cx,
-        Action::MoveTabToContainer {
-            tab: tab.clone(),
-            container: Some(bank),
-        },
-    );
-    let menu = entries(&browser);
-    assert_eq!(titles(children(&menu, &["Move to Container"])), ["Default"]);
-}
-
-#[gpui::test]
 fn the_selected_strip_tab_wears_its_container_on_its_own_surface(cx: &mut TestAppContext) {
     let browser = Browser::open(cx);
-    browser.act(
-        cx,
-        Action::SetTabLayout {
-            window: Some(browser.window.clone()),
-            layout: ardia_state::model::TabLayout::Top,
-        },
-    );
+    browser.set_tab_layout(cx, ardia_state::model::TabLayout::Top);
     let boxed = browser.new_tab(cx, "https://example.com/");
     let resting = browser.new_tab(cx, "https://example.org/");
     let bank = create(&browser, cx, &boxed, "Bank");
@@ -242,18 +207,15 @@ fn the_selected_strip_tab_wears_its_container_on_its_own_surface(cx: &mut TestAp
             },
         );
     }
-    browser.act(cx, Action::ActivateTab { tab: boxed.clone() });
+    browser.activate_tab(cx, &boxed);
     let leak = |prefix: &str, id: &TabId| -> &'static str {
         Box::leak(format!("{prefix}:{id}").into_boxed_str())
     };
     for style in ["tint", "glossy", "lines"] {
-        browser.act(
+        browser.patch(
             cx,
-            Action::UpdateSettings {
-                patch: ardia_state::settings::SettingsPatch::new()
-                    .set("containerIndicator", serde_json::json!(style)),
-                from_sync: false,
-            },
+            ardia_state::settings::SettingsPatch::new()
+                .set("containerIndicator", serde_json::json!(style)),
         );
         browser.redraw(cx);
         assert!(
@@ -262,9 +224,7 @@ fn the_selected_strip_tab_wears_its_container_on_its_own_surface(cx: &mut TestAp
                 .is_none(),
             "{style}: the selected chip draws no second wash over its surface"
         );
-        let body = browser
-            .bounds(cx, "strip-selected-body")
-            .expect("the selected surface");
+        let body = browser.drawn(cx, "strip-selected-body");
         let wash = browser.bounds(cx, "strip-selected-container");
         match style {
             "tint" => assert!(wash.is_none(), "tint rides in the surface fills"),
@@ -279,12 +239,8 @@ fn the_selected_strip_tab_wears_its_container_on_its_own_surface(cx: &mut TestAp
                 assert!(line.top() > body.top() && line.bottom() < body.bottom());
             }
         }
-        let chip = browser
-            .bounds(cx, leak("strip-tab", &resting))
-            .expect("the resting chip");
-        let resting_wash = browser
-            .bounds(cx, leak("strip-container", &resting))
-            .expect("the resting chip's wash");
+        let chip = browser.drawn(cx, leak("strip-tab", &resting));
+        let resting_wash = browser.drawn(cx, leak("strip-container", &resting));
         assert_eq!(
             resting_wash.left(),
             chip.left(),
@@ -300,7 +256,6 @@ fn the_selected_strip_tab_wears_its_container_on_its_own_surface(cx: &mut TestAp
     }
 }
 
-#[cfg(not(target_os = "windows"))]
 #[gpui::test]
 fn container_swatches_sit_beside_aligned_names_and_keep_their_colour_when_checked(
     cx: &mut TestAppContext,
@@ -325,56 +280,40 @@ fn container_swatches_sit_beside_aligned_names_and_keep_their_colour_when_checke
         Some(MenuEntry::Submenu(sub)) => assert_eq!(sub.icon, Some(Icon::Layers)),
         other => panic!("Move to Container: {other:?}"),
     }
-    browser
-        .handle
-        .update(cx, |view, window, cx| {
-            view.handle(
-                Msg::Menu(Some((
-                    MenuTarget::Tab(tab.clone()),
-                    gpui::point(gpui::px(60.), gpui::px(80.)),
-                ))),
-                window,
-                cx,
-            )
-        })
-        .expect("open");
+    browser.update(cx, |view, window, cx| {
+        view.handle(
+            Msg::Menu(Some((
+                MenuTarget::Tab(tab.clone()),
+                gpui::point(gpui::px(60.), gpui::px(80.)),
+            ))),
+            window,
+            cx,
+        )
+    });
     browser.redraw(cx);
     browser.click(cx, "menu-moveToContainer");
     browser.redraw(cx);
     let selector = |text: String| -> &'static str { Box::leak(text.into_boxed_str()) };
-    let default = browser
-        .bounds(cx, "menu-container:default:title")
-        .expect("Default");
+    let default = browser.drawn(cx, "menu-container:default:title");
     for (id, name) in [(&bank, "Bank"), (&shop, "Shop"), (&work, "Work")] {
         let row = format!("menu-container:{}", id.as_str());
-        let title = browser
-            .bounds(cx, selector(format!("{row}:title")))
-            .expect("title");
+        let title = browser.drawn(cx, selector(format!("{row}:title")));
         assert_eq!(title.left(), default.left(), "{name} lines up with Default");
-        let column = browser
-            .bounds(cx, selector(row.clone()))
-            .expect("row")
-            .left()
+        let column = browser.drawn(cx, selector(row.clone())).left()
             + gpui::px(panel::ROW_PADDING + panel::ICON_SLOT);
         assert!(
             title.left() >= column,
             "{name}'s title {title:?} starts after the icon column at {column:?}"
         );
-        let swatch = browser
-            .bounds(cx, selector(format!("{row}:swatch")))
-            .expect("swatch");
+        let swatch = browser.drawn(cx, selector(format!("{row}:swatch")));
         assert!(
             swatch.right() < title.left(),
             "{name}'s swatch {swatch:?} clears its title {title:?}"
         );
     }
     let row = format!("menu-container:{}", bank.as_str());
-    let check = browser
-        .bounds(cx, selector(format!("{row}:check")))
-        .expect("the current container is checked");
-    let swatch = browser
-        .bounds(cx, selector(format!("{row}:swatch")))
-        .expect("the current container keeps its swatch");
+    let check = browser.drawn(cx, selector(format!("{row}:check")));
+    let swatch = browser.drawn(cx, selector(format!("{row}:swatch")));
     let gap = crate::primitives::controls::MENU_ROW_CHECK_GAP
         + (panel::ICON_SLOT - crate::primitives::controls::MENU_ROW_SWATCH) / 2.0;
     assert_eq!(

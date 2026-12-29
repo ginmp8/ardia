@@ -1,7 +1,10 @@
+mod homes;
+
 use std::collections::HashSet;
 
 use ardia_state::ProfileId;
 use ardia_state::air_traffic::{LinkCondition, OpenAs, Rule, Target};
+use ardia_state::duplicate_tabs::{PageKey, same_page_key};
 use serde_json::{Value, json};
 
 use crate::coordinator::AppCoordinator;
@@ -10,6 +13,8 @@ use crate::import_readers::arc_extras::{
 };
 use crate::import_readers::{ImportedFavicon, ImportedTab, PinNode, SPLIT_ROLE, SpaceSuggestion};
 use crate::import_run::{IncomingTab, profile_color_for};
+pub use homes::ArcHomes;
+use homes::home_of;
 
 pub struct PlannedSpace {
     pub space: SpaceSuggestion,
@@ -112,22 +117,6 @@ pub fn arc_rule_id(id: &str) -> Option<String> {
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-'))
     .then(|| format!("arc-{id}"))
-}
-
-pub struct ArcHomes<'a> {
-    pub spaces: &'a std::collections::HashMap<String, ProfileId>,
-    pub named: &'a dyn Fn(&str) -> Option<ProfileId>,
-    pub fallback: ProfileId,
-}
-
-fn home_of(
-    space_id: Option<&str>,
-    space_name: Option<&str>,
-    homes: &ArcHomes<'_>,
-) -> Option<ProfileId> {
-    space_id
-        .and_then(|id| homes.spaces.get(id).cloned())
-        .or_else(|| space_name.and_then(|n| (homes.named)(n)))
 }
 
 fn link_target(to: &Destination, homes: &ArcHomes<'_>) -> Option<Target> {
@@ -285,7 +274,7 @@ impl AppCoordinator {
         homes: &ArcHomes<'_>,
     ) -> RoutingImported {
         let mut out = RoutingImported {
-            skipped: routing.skipped,
+            skipped: homes.missed(&routing.skipped),
             ..RoutingImported::default()
         };
         let mut config = (*self.store.snapshot().air_traffic).clone();
@@ -295,7 +284,7 @@ impl AppCoordinator {
                 condition(rule),
                 link_target(&rule.to, homes),
             ) else {
-                out.skipped += 1;
+                out.skipped += usize::from(!homes.cleared_target(&rule.to));
                 continue;
             };
             match config.add(Rule {
@@ -307,7 +296,7 @@ impl AppCoordinator {
             }) {
                 Ok(()) => out.rules += 1,
                 Err("exists") => out.already += 1,
-                Err(_) => out.skipped += 1,
+                Err(_) => out.skipped += usize::from(!homes.cleared_target(&rule.to)),
             }
         }
         out.fallback = match routing.fallback.as_ref() {
@@ -341,6 +330,11 @@ impl AppCoordinator {
                 }
             },
         };
+        let cleared = |to| homes.cleared_target(to);
+        if out.fallback != SettingOutcome::Applied && routing.fallback.as_ref().is_some_and(cleared)
+        {
+            out.fallback = SettingOutcome::None;
+        }
         let _ = self.dispatch_quietly(ardia_state::Action::SetAirTraffic { config });
         out
     }
@@ -364,10 +358,11 @@ impl AppCoordinator {
         let mut seen = HashSet::new();
         let mut entries = Vec::new();
         let mut out = ArchiveImported {
-            dropped: archive.dropped,
+            dropped: homes.missed(&archive.dropped),
             ..ArchiveImported::default()
         };
         for tab in &archive.tabs {
+            let cleared = homes.cleared(tab.space_id.as_deref());
             let profile = if tab.space_id.is_some() || tab.space_name.is_some() {
                 home_of(tab.space_id.as_deref(), tab.space_name.as_deref(), homes)
             } else {
@@ -376,7 +371,7 @@ impl AppCoordinator {
             let Some(profile) =
                 profile.filter(|p| state.profile(p.as_str()).is_some() && !p.is_incognito())
             else {
-                out.unresolved += 1;
+                out.unresolved += usize::from(!cleared);
                 continue;
             };
             let k = key(
@@ -388,6 +383,9 @@ impl AppCoordinator {
                 continue;
             }
             if entries.len() + out.already >= ardia_state::closed::MAX_CLEANED {
+                if cleared {
+                    seen.remove(&k);
+                }
                 continue;
             }
             if have.contains(&k) {
@@ -418,18 +416,18 @@ impl AppCoordinator {
         entries.reverse();
         let added = entries.len();
         if added > 0 {
-            let mut next = (*self.store.snapshot()).clone();
-            let mut closed = (*next.closed).clone();
-            let mut cleaned = closed.cleaned_tabs.clone();
-            cleaned.extend(entries);
-            cleaned.sort_by_key(|c| c.closed_at);
-            let over = cleaned
-                .len()
-                .saturating_sub(ardia_state::closed::MAX_CLEANED);
-            cleaned.drain(..over);
-            closed.cleaned_tabs = cleaned;
-            next.closed = std::sync::Arc::new(closed);
-            self.store.replace(next);
+            self.store.edit(|state| {
+                let mut next = state.clone();
+                let closed = std::sync::Arc::make_mut(&mut next.closed);
+                let cleaned = &mut closed.cleaned_tabs;
+                cleaned.extend(entries.iter().cloned());
+                cleaned.sort_by_key(|c| c.closed_at);
+                let over = cleaned
+                    .len()
+                    .saturating_sub(ardia_state::closed::MAX_CLEANED);
+                cleaned.drain(..over);
+                Some((next, ()))
+            });
         }
         out.tabs = added;
         out.over_quota = seen.len().saturating_sub(added + out.already);
@@ -555,10 +553,7 @@ impl AppCoordinator {
             tabs: Vec<IncomingTab>,
             skipped: usize,
             folders: Vec<(&'a PinNode, std::ops::Range<usize>)>,
-            seen_pages: HashSet<String>,
-        }
-        fn page_of(url: &str) -> String {
-            url.split('#').next().unwrap_or(url).to_owned()
+            seen_pages: HashSet<PageKey<'a>>,
         }
         fn walk<'a>(ctx: &mut FolderWalk<'a>, node: &'a PinNode, depth: usize) {
             if depth > 64 {
@@ -575,10 +570,10 @@ impl AppCoordinator {
                     }
                 };
                 match (&child.url, child.role.as_deref()) {
-                    (Some(_), _) => {
+                    (Some(url), _) => {
                         let mut tab = IncomingTab::from_pin(child, None);
                         tab.pin = None;
-                        if ctx.seen_pages.insert(page_of(&tab.url)) {
+                        if ctx.seen_pages.insert(same_page_key(url)) {
                             take(ctx, tab);
                         }
                     }
@@ -596,7 +591,7 @@ impl AppCoordinator {
                             && panes.iter().all(|p| {
                                 p.url
                                     .as_deref()
-                                    .is_some_and(|u| ctx.seen_pages.contains(&page_of(u)))
+                                    .is_some_and(|u| ctx.seen_pages.contains(&same_page_key(u)))
                             })
                         {
                             continue;
@@ -605,7 +600,9 @@ impl AppCoordinator {
                             let mut tab =
                                 IncomingTab::from_pin(pane, Some(format!("folder-{at}-{index}")));
                             tab.pin = None;
-                            ctx.seen_pages.insert(page_of(&tab.url));
+                            if let Some(url) = pane.url.as_deref() {
+                                ctx.seen_pages.insert(same_page_key(url));
+                            }
                             take(ctx, tab);
                         }
                     }
@@ -627,7 +624,7 @@ impl AppCoordinator {
         if usable.is_empty() {
             return (0, 0, None);
         }
-        let Some(window) = self.import_window(profile) else {
+        let Some(window) = self.window_for_tabs(profile, &usable) else {
             return (0, 0, None);
         };
         let mut groups = 0;

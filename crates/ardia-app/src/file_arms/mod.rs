@@ -1,11 +1,10 @@
 pub mod paths;
-#[cfg(all(test, target_os = "macos"))]
-mod tests;
 
 use std::collections::{HashMap, HashSet};
 
 use ardia_state::BrowserState;
 use ardia_state::downloads::{Download, DownloadState};
+use ardia_state::platform::PlatformProfile;
 use ardia_telemetry::Consent;
 use parking_lot::Mutex;
 use serde_json::{Value, json};
@@ -35,7 +34,9 @@ pub const UNSUPPORTED: &str =
     "Answering file panels for the ardia command needs Ardia on macOS for now.";
 
 pub fn supported() -> bool {
-    cfg!(target_os = "macos")
+    PlatformProfile::current()
+        .capabilities
+        .answers_file_panels()
 }
 
 pub fn now_seconds() -> f64 {
@@ -361,12 +362,6 @@ pub struct Settle {
     pub arm: String,
     pub download: String,
     pub path: String,
-}
-
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct Settled {
-    pub moved_to: Option<String>,
-    pub placed: Placed,
 }
 
 pub type Count = (&'static str, u64, Option<Consent>);

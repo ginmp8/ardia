@@ -38,8 +38,8 @@ struct DuoSidebar: View {
             tiles
           }
           Text("Today")
-            .font(.subheadline.weight(.medium))
-            .foregroundStyle(.secondary)
+            .textRole(.supporting).fontWeight(.medium)
+            .foregroundStyle(SemanticColor.supporting.scheme.style)
             .padding(.leading, DuoMetrics.sidebarHeadingLead)
             .padding(.top, DuoMetrics.sidebarHeadingTop)
             .padding(.bottom, DuoMetrics.sidebarHeadingBottom)
@@ -72,14 +72,17 @@ struct DuoSidebar: View {
     }
     .accessibilityElement(children: .contain)
     .accessibilityLabel(variant == .overlay ? "Sidebar" : "Tabs")
-    .alert(groupEditor?.title ?? "", isPresented: groupEditorShown, presenting: groupEditor) { editor in
-      TextField(TabGroupCopy.name, text: $groupName)
-      Button(editor.confirm) { commit(editor) }
-      Button(TabGroupCopy.cancel, role: .cancel) { groupEditor = nil }
+    .asks {
+      $0.alert(groupEditor?.title ?? "", isPresented: groupEditorShown, presenting: groupEditor) { editor in
+        TextField(TabGroupCopy.name, text: $groupName)
+        Button(editor.confirm) { commit(editor) }
+        Button(TabGroupCopy.cancel, role: .cancel) { groupEditor = nil }
+      }
     }
     .task(id: PinsLoad(spaceID: spaces?.currentSpaceID, opening: sidebar.openings)) { await loadPins() }
     .onChange(of: sidebar.openings) { resetIncognito() }
     .onChange(of: model.selectedTab?.id) { resetIncognito() }
+    .hidesInAppSwitcher(whileShowingIncognito: incognito && (variant == .panel || sidebar.isOnScreen))
   }
 
   private var visiblePins: [OmniboxPin] {
@@ -88,7 +91,7 @@ struct DuoSidebar: View {
 
   private func resetIncognito() {
     chosenIncognito = nil
-    model.isIncognito = incognito
+    if let selected = model.selectedTab { model.followMode(of: selected) }
   }
 
   private struct PinsLoad: Hashable {
@@ -135,7 +138,7 @@ struct DuoSidebar: View {
   private var spaceTitle: some View {
     if incognito {
       Label("Incognito", systemImage: "eyeglasses")
-        .font(.body.weight(.semibold))
+        .textRole(.label)
         .labelStyle(.titleOnly)
         .accessibilityAddTraits(.isHeader)
     } else if let spaces, let current = spaces.currentSpace, spaces.spaces.count > 1 {
@@ -164,7 +167,7 @@ struct DuoSidebar: View {
         .accessibilityAddTraits(.isHeader)
     } else {
       Text("Tabs")
-        .font(.body.weight(.semibold))
+        .textRole(.label)
         .lineLimit(1)
         .accessibilityAddTraits(.isHeader)
     }
@@ -179,11 +182,11 @@ struct DuoSidebar: View {
       }
       Text(space.name).lineLimit(1)
       if chevron {
-        Image(systemName: "chevron.down").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+        Image(systemName: "chevron.down").textRole(.tiny).fontWeight(.semibold).foregroundStyle(SemanticColor.supporting.scheme.style)
       }
     }
-    .font(.body.weight(.semibold))
-    .foregroundStyle(.primary)
+    .textRole(.label)
+    .foregroundStyle(SemanticColor.text.scheme.style)
   }
 
   private var incognitoSwitch: some View {
@@ -193,8 +196,8 @@ struct DuoSidebar: View {
       chosenIncognito = !on
       model.isIncognito = !on
     } label: {
-      IncognitoEyes(isOpen: on, size: DuoMetrics.sidebarRowIcon)
-        .foregroundStyle(.primary)
+      SidebarIncognitoEyes(isOpen: on, size: DuoMetrics.sidebarRowIcon)
+        .foregroundStyle(SemanticColor.text.scheme.style)
         .frame(width: DuoMetrics.hitTarget, height: DuoMetrics.hitTarget)
         .contentShape(.rect)
     }
@@ -275,9 +278,9 @@ struct DuoSidebar: View {
   private func tileFace(pageURL: String?, folder: Bool) -> some View {
     Group {
       if folder {
-        Image(systemName: "folder.fill").font(.system(size: DuoMetrics.sidebarTileIcon)).foregroundStyle(.secondary)
+        Image(systemName: "folder.fill").font(.system(size: DuoMetrics.sidebarTileIcon)).foregroundStyle(SemanticColor.supporting.scheme.style)
       } else {
-        Favicon(image: nil, pageURL: pageURL, size: DuoMetrics.sidebarTileIcon)
+        Favicon(image: nil, pageURL: pageURL, isPrivate: incognito, size: DuoMetrics.sidebarTileIcon)
       }
     }
     .frame(maxWidth: .infinity)
@@ -316,16 +319,16 @@ struct DuoSidebar: View {
     } label: {
       HStack(spacing: DuoMetrics.sidebarRowGap) {
         Image(systemName: group.isCollapsed ? "chevron.right" : "chevron.down")
-          .font(.caption.weight(.semibold))
+          .textRole(.tiny).fontWeight(.semibold)
           .frame(width: DuoMetrics.sidebarRowIcon)
         Text(group.name)
-          .font(.subheadline.weight(.medium))
+          .textRole(.supporting).fontWeight(.medium)
           .lineLimit(1)
           .frame(maxWidth: .infinity, alignment: .leading)
         Text(TabGroupCopy.tabCount(group.tabIDs.count))
-          .font(.footnote)
+          .textRole(.caption)
       }
-      .foregroundStyle(.secondary)
+      .foregroundStyle(SemanticColor.supporting.scheme.style)
       .padding(.leading, DuoMetrics.sidebarRowLead)
       .padding(.trailing, DuoMetrics.sidebarRowLead)
       .frame(height: DuoMetrics.sidebarRowPitch)
@@ -380,15 +383,15 @@ struct DuoSidebar: View {
         HStack(spacing: DuoMetrics.sidebarRowGap) {
           Group {
             if tab.isPrivate {
-              IncognitoEyes(size: DuoMetrics.sidebarRowIcon)
+              SidebarIncognitoEyes(size: DuoMetrics.sidebarRowIcon)
             } else {
-              Favicon(image: nil, pageURL: tab.url, size: DuoMetrics.sidebarRowIcon)
+              Favicon(image: nil, pageURL: tab.url, isPrivate: tab.isPrivate, size: DuoMetrics.sidebarRowIcon)
             }
           }
           .frame(width: DuoMetrics.sidebarRowIcon)
           Text(title)
-            .font(.body)
-            .foregroundStyle(.primary)
+            .textRole(.body)
+            .foregroundStyle(SemanticColor.text.scheme.style)
             .lineLimit(1)
             .frame(maxWidth: .infinity, alignment: .leading)
         }
@@ -404,7 +407,7 @@ struct DuoSidebar: View {
         Button("Close Tab", systemImage: "xmark") { model.closeTab(id: tab.id) }
           .labelStyle(.iconOnly)
           .font(.system(size: DuoMetrics.sidebarCloseGlyph, weight: .semibold))
-          .foregroundStyle(.secondary)
+          .foregroundStyle(SemanticColor.supporting.scheme.style)
           .frame(width: DuoMetrics.sidebarRowClose, height: DuoMetrics.sidebarRowHeight)
           .contentShape(.rect)
           .buttonStyle(.ardiaGlyphOnGlass)
@@ -432,15 +435,16 @@ struct DuoSidebar: View {
         Image(systemName: "plus")
           .font(.system(size: DuoMetrics.sidebarPlusGlyph, weight: .medium))
           .frame(width: DuoMetrics.sidebarRowIcon)
-        Text(DuoTabTitle.newTab).font(.body)
+        Text(DuoTabTitle.newTab).textRole(.body)
       }
-      .foregroundStyle(.secondary)
+      .foregroundStyle(SemanticColor.supporting.scheme.style)
       .padding(.leading, DuoMetrics.sidebarRowLead)
       .frame(maxWidth: .infinity, minHeight: DuoMetrics.sidebarRowPitch, alignment: .leading)
       .contentShape(.rect)
     }
     .buttonStyle(.ardiaRow)
-    .accessibilityLabel(DuoTabTitle.newTab)
+    .accessibilityLabel(DuoTabTitle.newTabLabel(incognito: incognito))
+    .accessibilityInputLabels(DuoTabTitle.newTabNames(incognito: incognito))
   }
 
   private func editAddress() {
@@ -450,7 +454,7 @@ struct DuoSidebar: View {
       return
     }
     let url = session.existingTab(selected.id)?.state.url?.absoluteString ?? selected.url
-    model.send(.openSearch(SearchSession(anchor: .address, query: url, incognito: selected.isPrivate)))
+    model.editAddress(url, incognito: selected.isPrivate)
   }
 
   private func openPinned(_ link: PinnedLink) {
@@ -463,6 +467,7 @@ struct DuoSidebar: View {
   }
 
   private func present(_ route: SheetRoute) {
+    model.isIncognito = incognito
     close()
     model.send(.present(route))
   }

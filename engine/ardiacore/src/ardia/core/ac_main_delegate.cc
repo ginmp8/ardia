@@ -6,7 +6,6 @@
 #include <string_view>
 #include <utility>
 #include <variant>
-#include <vector>
 
 #include "ardia/core/ac_fatal_note.h"
 #include "ardia/core/ac_feature_switches.h"
@@ -30,6 +29,8 @@
 #include "chrome/browser/ardia/ac_cli_console_ring.h"
 #include "chrome/browser/ardia/ac_cli_lean_mode.h"
 #include "chrome/browser/ardia/ac_cli_network_ring.h"
+#include "chrome/browser/ardia/ac_ipc_channel.h"
+#include "chrome/browser/ardia/ac_profile_deletion.h"
 #include "chrome/browser/ardia/ac_scripts_policy.h"
 #include "chrome/browser/chrome_content_browser_client.h"
 #include "chrome/common/chrome_paths.h"
@@ -79,6 +80,7 @@ bool IsBundledComponentExtension(const extensions::ExtensionId& extension_id) {
 
 constexpr const char* kSwitchesThatOpenTheProfile[] = {
     "allow-insecure-localhost",
+    "ardia-out-of-process-engine",
     "auto-open-devtools-for-tabs",
     "custom-devtools-frontend",
     "devtools-flags",
@@ -303,8 +305,10 @@ class ACContentBrowserClient : public ChromeContentBrowserClient {
       bool is_integration_test) override {
     std::unique_ptr<content::BrowserMainParts> chrome =
         ChromeContentBrowserClient::CreateBrowserMainParts(is_integration_test);
-    static_cast<ChromeBrowserMainParts*>(chrome.get())
-        ->AddParts(std::make_unique<ACBrowserMainExtraParts>());
+    auto* parts = static_cast<ChromeBrowserMainParts*>(chrome.get());
+    parts->AddParts(std::make_unique<ardia::ProfileDeletionParts>(
+        MacProfileDeletionHost()));
+    parts->AddParts(std::make_unique<ACBrowserMainExtraParts>());
     return std::make_unique<ACBrowserMainParts>(std::move(chrome));
   }
 };
@@ -327,31 +331,29 @@ ACMainDelegate::~ACMainDelegate() = default;
 
 namespace {
 
-void KeepMemoryReducer(base::CommandLine* command_line) {
-  const std::string flags = command_line->GetSwitchValueASCII(blink::switches::kJavaScriptFlags);
-  std::vector<std::string> kept;
-  bool dropped = false;
-  for (const std::string& flag :
-       base::SplitString(flags, " ,", base::TRIM_WHITESPACE, base::SPLIT_WANT_NONEMPTY)) {
-    if (flag == "--no-memory-reducer" || flag == "--no_memory_reducer") {
-      dropped = true;
-    } else {
-      kept.push_back(flag);
-    }
-  }
-  if (!dropped) {
-    return;
-  }
+void UseIdleMemoryReducerInExtensions(base::CommandLine* command_line) {
+  auto flags = base::SplitString(
+      command_line->GetSwitchValueASCII(blink::switches::kJavaScriptFlags),
+      " ,\t\n\r\f\v", base::TRIM_WHITESPACE, base::SPLIT_WANT_NONEMPTY);
+  SetExtensionMemoryDefaults(flags);
   command_line->RemoveSwitch(blink::switches::kJavaScriptFlags);
-  if (!kept.empty()) {
-    command_line->AppendSwitchASCII(blink::switches::kJavaScriptFlags, base::JoinString(kept, " "));
+  command_line->AppendSwitchASCII(blink::switches::kJavaScriptFlags,
+                                  base::JoinString(flags, " "));
+}
+
+void MergeUnlessDecided(base::CommandLine* command_line,
+                        const char* list,
+                        std::string_view feature) {
+  if (!CommandLineDecidesFeature(*command_line, feature)) {
+    MergeFeatures(command_line, list, feature);
   }
 }
 
 constexpr int kDiskSpaceCheckSeconds = 60;
 
 void QuietIdleTimers(base::CommandLine* command_line) {
-  MergeFeatures(command_line, switches::kEnableFeatures, "PartitionAllocAdaptiveMemoryReclaimInterval");
+  MergeUnlessDecided(command_line, switches::kEnableFeatures,
+                     "PartitionAllocAdaptiveMemoryReclaimInterval");
   g_ardia_skip_cpu_health_sampling = true;
   g_ardia_disk_space_check_seconds = kDiskSpaceCheckSeconds;
   g_ardia_lazy_storage_usage = true;
@@ -361,30 +363,49 @@ void QuietIdleTimers(base::CommandLine* command_line) {
   g_ardia_hybrid_scan_on_demand = true;
 }
 
+void TrimStartupAndSwitchWork(base::CommandLine* command_line) {
+  MergeUnlessDecided(command_line, switches::kDisableFeatures,
+                     "SettingsGlowupJourneys");
+  MergeUnlessDecided(command_line, switches::kDisableFeatures,
+                     "TabHoverCardImages");
+  MergeUnlessDecided(command_line, switches::kEnableFeatures,
+                     "DeferSpellcheckInitialization");
+  MergeUnlessDecided(command_line, switches::kEnableFeatures,
+                     "OnlyUseWindowResizeHelperOnResize");
+  ConfigureLazyKeyedServices(command_line);
+}
+
 }
 
 std::optional<int> ACMainDelegate::BasicStartupComplete() {
   base::CommandLine* command_line = base::CommandLine::ForCurrentProcess();
   MergeFeatures(command_line, switches::kDisableFeatures,
                 "Glic,GlicActor,GlicActorUi,ApiGlicPrivate,ContextualCueing,"
-                "GlicZeroStateSuggestions,SettingsGlowupJourneys");
+                "GlicZeroStateSuggestions");
   if (!command_line->HasSwitch(switches::kProcessType)) {
     NoteFatalMessagesInCrashReports();
     g_ardia_background_instance = BackgroundInstance();
     DecideTestGateAtStartup();
     KeepRealProfileClosed(command_line, "at startup");
+    if (OutOfProcessEngine()) {
+      ardia::ipc::HoldShellSocket();
+    }
     GuardSafeStorageKey(*command_line);
     command_line->AppendSwitch(switches::kNoStartupWindow);
     command_line->AppendSwitch(switches::kNoFirstRun);
     command_line->AppendSwitch(switches::kNoDefaultBrowserCheck);
     command_line->AppendSwitch("keep-old-history");
     command_line->RemoveSwitch(switches::kMakeDefaultBrowser);
-    MergeFeatures(command_line, switches::kEnableFeatures, "WebContentsDiscard");
+    MergeUnlessDecided(command_line, switches::kEnableFeatures,
+                       "WebContentsDiscard");
     ReportDanglingUnretainedWithoutCrashing(command_line);
     QuietIdleTimers(command_line);
+    TrimStartupAndSwitchWork(command_line);
   }
-  if (command_line->HasSwitch(extensions::switches::kExtensionProcess)) {
-    KeepMemoryReducer(command_line);
+  if (command_line->HasSwitch(extensions::switches::kExtensionProcess) &&
+      command_line->GetSwitchValueASCII(switches::kProcessType) ==
+          switches::kRendererProcess) {
+    UseIdleMemoryReducerInExtensions(command_line);
   }
   return ChromeMainDelegate::BasicStartupComplete();
 }

@@ -9,8 +9,9 @@ use parking_lot::Mutex;
 use serde_json::{Value, json};
 
 use super::devtools_inspect::{Inspection, SESSION_ENDED};
-use super::source_maps::{Resolver, generated_position_for, is_data_url, safe_whole, utf16_slice};
-use super::table::{Done, Run, SocketMethod};
+use super::kit::{bad, failed, or_done, refused};
+use super::source_maps::{Resolver, generated_position_for, is_data_url, safe_whole, text};
+use super::table::{Done, SocketMethod, method};
 use super::targets::{STOPPED, Serving, tab_of, timer};
 use crate::coordinator::AppCoordinator;
 use crate::ipc::ControlError;
@@ -36,6 +37,7 @@ struct Script {
 #[derive(Default)]
 pub struct ScriptBook {
     scripts: Vec<(String, Script)>,
+    held: HashSet<String>,
     frames: HashSet<String>,
     frame_contexts: HashMap<String, f64>,
     map_bytes: usize,
@@ -92,28 +94,17 @@ fn with_reserved<R>(run: impl FnOnce(&mut HashMap<u64, usize>) -> R) -> R {
     RESERVED.with(|reserved| run(&mut reserved.borrow_mut()))
 }
 
-fn text(value: Option<&Value>, max: usize) -> Option<String> {
-    value.and_then(Value::as_str).map(|s| utf16_slice(s, max))
-}
-
 pub fn checked_expression(value: &str, what: &str) -> Result<String, ControlError> {
     if value.trim().is_empty() {
-        return Err(ControlError::new(
-            "bad_request",
-            format!("{what} can't be empty."),
-        ));
+        return Err(bad(format!("{what} can't be empty.")));
     }
     if value.encode_utf16().count() > MAX_EXPRESSION {
-        return Err(ControlError::new(
-            "bad_request",
-            format!("{what} is longer than {MAX_EXPRESSION} characters."),
-        ));
+        return Err(bad(format!(
+            "{what} is longer than {MAX_EXPRESSION} characters."
+        )));
     }
     if value.contains('\0') {
-        return Err(ControlError::new(
-            "bad_request",
-            format!("{what} can't contain a NUL character."),
-        ));
+        return Err(bad(format!("{what} can't contain a NUL character.")));
     }
     Ok(value.to_owned())
 }
@@ -132,6 +123,9 @@ pub fn logpoint_condition(id: &str, expression: &str, condition: Option<&str>) -
 
 impl ScriptBook {
     fn forget(&mut self, id: &str) {
+        if !self.held.remove(id) {
+            return;
+        }
         if let Some(at) = self.scripts.iter().position(|(known, _)| known == id) {
             let (_, script) = self.scripts.remove(at);
             let bytes = script.source_map_url.map_or(0, |u| u.len());
@@ -142,10 +136,7 @@ impl ScriptBook {
 
     fn discard(&mut self) {
         RETAINED_MAP_BYTES.fetch_sub(self.map_bytes, Ordering::AcqRel);
-        self.map_bytes = 0;
-        self.scripts.clear();
-        self.frames.clear();
-        self.frame_contexts.clear();
+        *self = ScriptBook::default();
     }
 
     pub fn record(&mut self, params: &Value) {
@@ -202,6 +193,7 @@ impl ScriptBook {
         let bytes = kept.map_or(0, str::len);
         self.map_bytes += bytes;
         RETAINED_MAP_BYTES.fetch_add(bytes, Ordering::AcqRel);
+        self.held.insert(id.clone());
         self.scripts.push((
             id,
             Script {
@@ -263,15 +255,11 @@ fn locate(book: &ScriptBook, url: &str, line: i64, column: Option<i64>) -> Optio
     None
 }
 
-fn absorb(held: &Held) -> Result<(), ControlError> {
-    let events = held.inspection.events()?;
-    let mut book = held.book.lock();
-    for (method, params) in events {
-        if method == "Debugger.scriptParsed" {
-            book.record(&params);
-        }
-    }
-    Ok(())
+async fn absorb(held: &Held) -> Result<(), ControlError> {
+    let record = |params: &Value| held.book.lock().record(params);
+    held.inspection
+        .read_each("Debugger.scriptParsed", record)
+        .await
 }
 
 fn release(key: &Key, only: &Rc<Held>) {
@@ -304,10 +292,7 @@ async fn held_for(
             break;
         }
         if waited.elapsed() > OPENING_WAIT {
-            return Err(ControlError::new(
-                "failed",
-                "The tab didn't open an inspection session in time.",
-            ));
+            return Err(failed("The tab didn't open an inspection session in time."));
         }
         let _ = timer(Duration::from_millis(25)).await;
     }
@@ -324,7 +309,7 @@ async fn held_for(
                 .send("Debugger.enable", json!({ "maxScriptsCacheSize": 0 }))
                 .await?;
             let _ = timer(SCRIPTS_SETTLE).await;
-            absorb(&held)
+            absorb(&held).await
         }
         .await;
         if let Err(problem) = prepared {
@@ -371,12 +356,9 @@ async fn set_logpoint(
     };
     let reserved = with_reserved(|r| r.get(&request.connection).copied().unwrap_or(0));
     if held_count(request.connection) + reserved >= MAX_LOGPOINTS_PER_CONNECTION {
-        return Err(ControlError::new(
-            "refused",
-            format!(
-                "A connection can hold at most {MAX_LOGPOINTS_PER_CONNECTION} logpoints; clear some first."
-            ),
-        ));
+        return Err(refused(format!(
+            "A connection can hold at most {MAX_LOGPOINTS_PER_CONNECTION} logpoints; clear some first."
+        )));
     }
     with_reserved(|r| *r.entry(request.connection).or_default() += 1);
     let key: Key = (request.connection, request.tab.to_string());
@@ -418,9 +400,9 @@ async fn place(
     serving: &Serving,
 ) -> Result<Value, ControlError> {
     if !serving.serving() {
-        return Err(ControlError::new("failed", STOPPED));
+        return Err(failed(STOPPED));
     }
-    absorb(held)?;
+    absorb(held).await?;
     let found = locate(
         &held.book.lock(),
         &request.url,
@@ -463,10 +445,7 @@ async fn place(
     };
     let Some(breakpoint_id) = text(reply.get("breakpointId"), 1024).filter(|b| !b.is_empty())
     else {
-        return Err(ControlError::new(
-            "failed",
-            "The tab didn't accept the logpoint.",
-        ));
+        return Err(failed("The tab didn't accept the logpoint."));
     };
     let logpoint = Logpoint {
         id,
@@ -478,11 +457,11 @@ async fn place(
         original: target.original,
     };
     if held.inspection.is_closed() {
-        return Err(ControlError::new("failed", SESSION_ENDED));
+        return Err(failed(SESSION_ENDED));
     }
     held.logpoints.lock().push(logpoint.clone());
     if !serving.serving() {
-        return Err(ControlError::new("failed", STOPPED));
+        return Err(failed(STOPPED));
     }
     let locations = if reply.get("actualLocation").is_some_and(Value::is_object) {
         1
@@ -496,19 +475,16 @@ async fn place(
     answer["bound"] = json!(locations > 0);
     answer["pending"] = json!(locations == 0);
     answer["matchedScript"] = json!(matched_script);
+    held.inspection.mark_truncated(&mut answer);
     Ok(answer)
 }
 
 fn logpoint(c: &AppCoordinator, connection: u64, params: Value, done: Done) {
     let consent = ardia_telemetry::counts::consent_in_scope();
     let state = c.store().snapshot();
-    let tab = match tab_of(&state, params.get("tab")) {
-        Ok(tab) => tab,
-        Err(problem) => return done(Err(problem)),
-    };
+    let tab = or_done!(tab_of(&state, params.get("tab")), done);
     let (Some(engine), Some(target)) = (c.engine(), super::tab_engine::engine_tab(c, &tab)) else {
-        return done(Err(ControlError::new(
-            "failed",
+        return done(Err(failed(
             "This Ardia can't open a DevTools inspection session on a tab yet.",
         )));
     };
@@ -527,8 +503,7 @@ fn logpoint(c: &AppCoordinator, connection: u64, params: Value, done: Done) {
             .unwrap_or(false);
         if !owned {
             ardia_telemetry::counts::add_for(consent.as_ref(), "cli_devtools_logpoints_refused", 1);
-            return done(Err(ControlError::new(
-                "refused",
+            return done(Err(refused(
                 "Logpoints go only on a tab the ardia command opened.",
             )));
         }
@@ -541,13 +516,12 @@ fn logpoint(c: &AppCoordinator, connection: u64, params: Value, done: Done) {
             .unwrap_or_default()
             .to_owned();
         if url.is_empty() || url.encode_utf16().count() > 2048 || url.contains('\0') {
-            return done(Err(ControlError::new(
-                "bad_request",
+            return done(Err(bad(
                 "url must be a script address or a source path of at most 2048 characters.",
             )));
         }
         let Some(coordinator) = weak.upgrade() else {
-            return done(Err(ControlError::new("failed", STOPPED)));
+            return done(Err(failed(STOPPED)));
         };
         let request = Request {
             connection,
@@ -634,10 +608,9 @@ fn clear(c: &AppCoordinator, connection: u64, params: Value, done: Done) {
             }
         }
         if let Some(id) = wanted.filter(|_| cleared == 0) {
-            return done(Err(ControlError::new(
-                "bad_request",
-                format!("There's no logpoint {id} on this connection."),
-            )));
+            return done(Err(bad(format!(
+                "There's no logpoint {id} on this connection."
+            ))));
         }
         done(Ok(json!({ "cleared": cleared })))
     });
@@ -681,50 +654,36 @@ fn line(description: &str) -> Value {
 }
 
 pub const METHODS: &[SocketMethod] = &[
-    SocketMethod {
-        name: "devtools.logpoint",
-        mutates: true,
-        description: "Log an expression each time a line runs, without pausing the page, on a tab the command opened. url is the script's address or an original source path its source map names; the line is mapped through the map. Its console line starts with the answer's label. expression and condition run as the page's own JavaScript where the line runs, with the page's privileges, so they can change page state; keep them to reads. Logpoints end when this connection closes or the tab's inspection session ends",
-        params: || {
-            json!({ "type": "object", "properties": {
-                "tab": { "type": "string", "description": "A tab id from windows or tabs.list" },
-                "url": { "type": "string", "description": "The script address, or an original source path like src/app.ts" },
-                "line": line("Line number, from 1"),
-                "column": line("Column number, from 1"),
-                "expression": { "type": "string", "description": format!("What to log, a JavaScript expression evaluated where the line runs (at most {MAX_EXPRESSION} characters)") },
-                "condition": { "type": "string", "description": "Log only when this JavaScript expression is truthy" }
-            }, "required": ["tab", "url", "line", "expression"], "additionalProperties": false })
-        },
-        result: "{id, tab, url, line, column, original, label, bound, pending, matchedScript}",
-        run: Run::Later(logpoint),
-        wait: Some(Duration::from_secs(40)),
+    method! {
+        "devtools.logpoint", true, Later(logpoint) wait Some(Duration::from_secs(40)), "{id, tab, url, line, column, original, label, bound, pending, matchedScript, truncated?, eventsDropped?}",
+        "Log an expression each time a line runs, without pausing the page, on a tab the command opened. url is the script's address or an original source path its source map names; the line is mapped through the map. Its console line starts with the answer's label. expression and condition run as the page's own JavaScript where the line runs, with the page's privileges, so they can change page state; keep them to reads. Logpoints end when this connection closes or the tab's inspection session ends",
+        json!({ "type": "object", "properties": {
+            "tab": { "type": "string", "description": "A tab id from windows or tabs.list" },
+            "url": { "type": "string", "description": "The script address, or an original source path like src/app.ts" },
+            "line": line("Line number, from 1"),
+            "column": line("Column number, from 1"),
+            "expression": { "type": "string", "description": format!("What to log, a JavaScript expression evaluated where the line runs (at most {MAX_EXPRESSION} characters)") },
+            "condition": { "type": "string", "description": "Log only when this JavaScript expression is truthy" }
+        }, "required": ["tab", "url", "line", "expression"], "additionalProperties": false })
     },
-    SocketMethod {
-        name: "devtools.logpoints",
-        mutates: false,
-        description: "The logpoints this connection holds",
-        params: || json!({ "type": "object", "properties": {}, "required": [], "additionalProperties": false }),
-        result: "[{id, tab, url, line, column, original, label}]",
-        run: Run::Now(list),
-        wait: None,
+    method! {
+        "devtools.logpoints", false, Now(list), "[{id, tab, url, line, column, original, label}]",
+        "The logpoints this connection holds",
+        json!({ "type": "object", "properties": {}, "required": [], "additionalProperties": false })
     },
-    SocketMethod {
-        name: "devtools.clearLogpoint",
-        mutates: true,
-        description: "Remove one of this connection's logpoints, or all of them when id is left out",
-        params: || {
-            json!({ "type": "object", "properties": {
-                "id": { "type": "string", "description": "A logpoint id from devtools.logpoint" }
-            }, "required": [], "additionalProperties": false })
-        },
-        result: "{cleared}",
-        run: Run::Later(clear),
-        wait: Some(Duration::from_secs(30)),
+    method! {
+        "devtools.clearLogpoint", true, Later(clear) wait Some(Duration::from_secs(30)), "{cleared}",
+        "Remove one of this connection's logpoints, or all of them when id is left out",
+        json!({ "type": "object", "properties": {
+            "id": { "type": "string", "description": "A logpoint id from devtools.logpoint" }
+        }, "required": [], "additionalProperties": false })
     },
 ];
 
 #[cfg(test)]
 mod tests {
+    use futures::FutureExt as _;
+
     use super::*;
 
     #[test]
@@ -765,5 +724,90 @@ mod tests {
         assert_eq!(mapped.script_id.as_deref(), Some("7"));
         assert!(locate(&book, "src/none.ts", 1, None).is_none());
         book.discard();
+    }
+
+    const SCRIPT: &str = "https://x.test/app.js";
+
+    #[test]
+    fn a_script_parsed_again_moves_to_the_end_once() {
+        let mut book = ScriptBook::default();
+        let script = |id: &str, url: &str| json!({ "scriptId": id, "url": url });
+        for (id, url) in [("1", "a.js"), ("2", "b.js"), ("1", "c.js"), ("3", "d.js")] {
+            book.record(&script(id, url));
+        }
+        let kept: Vec<(&str, &str)> = book
+            .scripts
+            .iter()
+            .map(|(id, s)| (id.as_str(), s.url.as_str()))
+            .collect();
+        assert_eq!(kept, [("2", "b.js"), ("1", "c.js"), ("3", "d.js")]);
+        assert_eq!(book.held.len(), book.scripts.len());
+        book.discard();
+        assert!(book.held.is_empty());
+    }
+
+    fn held_with_a_script_to_read() -> Rc<Held> {
+        crate::control_ops::devtools::watch_inspection(1, "", "o");
+        crate::control_ops::devtools::route(
+            &json!({ "session": 1, "method": "Debugger.scriptParsed", "params": { "scriptId": "7", "url": SCRIPT, "sourceMapURL": "data:application/json,{}" } }),
+        );
+        Rc::new(Held {
+            inspection: Inspection::watching(1),
+            book: Mutex::new(ScriptBook::default()),
+            logpoints: Mutex::new(Vec::new()),
+            pending: AtomicUsize::new(0),
+        })
+    }
+
+    #[test]
+    fn a_lookup_waits_for_the_scripts_another_call_is_still_reading() {
+        let _scope = crate::control_scope::ControlScope::isolated();
+        let held = held_with_a_script_to_read();
+        let parse = crate::control_ops::devtools::gate_next_parse();
+        let mut first = Box::pin(absorb(&held));
+        assert!(
+            (&mut first).now_or_never().is_none(),
+            "the first call is still reading"
+        );
+        let mut second = Box::pin(async {
+            absorb(&held).await.expect("open");
+            locate(&held.book.lock(), SCRIPT, 3, None).is_some()
+        });
+        assert!(
+            (&mut second).now_or_never().is_none(),
+            "the second call didn't wait for the first"
+        );
+        drop(parse);
+        let (first, found) = futures::executor::block_on(async { futures::join!(first, second) });
+        assert!(first.is_ok());
+        assert!(
+            found,
+            "the second call missed a script the first was still reading"
+        );
+        held.book.lock().discard();
+    }
+
+    #[test]
+    fn scripts_read_after_their_inspection_ended_are_not_kept() {
+        let _scope = crate::control_scope::ControlScope::isolated();
+        let held = held_with_a_script_to_read();
+        let key: Key = (1, "tab".to_owned());
+        with_held(|all| all.insert(key.clone(), held.clone()));
+        let parse = crate::control_ops::devtools::gate_next_parse();
+        let mut reading = Box::pin(absorb(&held));
+        assert!(
+            (&mut reading).now_or_never().is_none(),
+            "the tab closes while its scripts are still being read"
+        );
+        release(&key, &held);
+        assert!(held.inspection.is_closed());
+        drop(parse);
+        assert!(futures::executor::block_on(reading).is_err());
+        let book = held.book.lock();
+        assert!(book.scripts.is_empty());
+        assert_eq!(
+            book.map_bytes, 0,
+            "a closed tab gives its source map room back"
+        );
     }
 }

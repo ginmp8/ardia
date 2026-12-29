@@ -29,6 +29,7 @@ use serde_json::{Map, Value};
 
 use super::env::V3Env;
 use super::grants::Effective;
+use super::hot_reload::loaded::Loaded;
 use super::manifest::ManifestV3;
 use super::ui::UiSink;
 
@@ -78,6 +79,7 @@ impl Teardown {
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct ThemeInfo {
     pub dark: bool,
+    pub glass: bool,
     pub tokens: Vec<(String, String)>,
     pub revision: u64,
 }
@@ -89,7 +91,12 @@ impl ThemeInfo {
             .iter()
             .map(|(name, value)| (name.clone(), Value::String(value.clone())))
             .collect();
-        serde_json::json!({ "dark": self.dark, "tokens": tokens, "revision": self.revision })
+        serde_json::json!({
+            "dark": self.dark,
+            "glass": self.glass,
+            "tokens": tokens,
+            "revision": self.revision
+        })
     }
 }
 
@@ -109,6 +116,7 @@ pub struct PluginCtx {
     pub theme: Arc<RwLock<ThemeInfo>>,
     pub teardown: Teardown,
     pub cdp: cdp::Sessions,
+    connections: std::sync::OnceLock<Arc<net::Open>>,
     pub cdp_routes: Arc<cdp::Routes>,
     pub processes: Arc<super::inspector::ProcessLedger>,
     pub next_process_id: Arc<AtomicU64>,
@@ -116,6 +124,8 @@ pub struct PluginCtx {
     pub audit: Arc<super::inspector::AccessAudit>,
     pub journal: Arc<super::event_journal::EventJournal>,
     pub stores: Arc<storage::ScopedStores>,
+    pub clearing: Arc<crate::plugins::secrets::Clearing>,
+    pub loaded: Loaded,
     emitters: Mutex<HashMap<(String, String), HostEmitter>>,
     runtime: Mutex<Option<ShellRuntime>>,
     io_threads: Arc<AtomicUsize>,
@@ -135,6 +145,8 @@ pub struct CtxParts {
     pub cdp_routes: Arc<cdp::Routes>,
     pub journal: Arc<super::event_journal::EventJournal>,
     pub profile_gate: Arc<storage::ProfileStoreGate>,
+    pub clearing: Arc<crate::plugins::secrets::Clearing>,
+    pub loaded: Loaded,
 }
 
 impl PluginCtx {
@@ -157,6 +169,7 @@ impl PluginCtx {
             theme: parts.theme,
             teardown: Teardown::default(),
             cdp: cdp::Sessions::default(),
+            connections: Default::default(),
             cdp_routes: parts.cdp_routes,
             processes: Arc::default(),
             next_process_id: Arc::new(AtomicU64::new(0)),
@@ -164,6 +177,8 @@ impl PluginCtx {
             audit: Arc::default(),
             journal: parts.journal,
             stores,
+            clearing: parts.clearing,
+            loaded: parts.loaded,
             emitters: Mutex::new(HashMap::new()),
             runtime: Mutex::new(None),
             io_threads: Arc::new(AtomicUsize::new(0)),
@@ -185,6 +200,7 @@ impl PluginCtx {
             theme: Arc::clone(&self.theme),
             teardown: Teardown::default(),
             cdp: cdp::Sessions::default(),
+            connections: Default::default(),
             cdp_routes: Arc::clone(&self.cdp_routes),
             processes: Arc::clone(&self.processes),
             next_process_id: Arc::clone(&self.next_process_id),
@@ -192,6 +208,8 @@ impl PluginCtx {
             audit: Arc::clone(&self.audit),
             journal: Arc::clone(&self.journal),
             stores: Arc::clone(&self.stores),
+            clearing: Arc::clone(&self.clearing),
+            loaded: self.loaded.clone(),
             emitters: Mutex::new(HashMap::new()),
             runtime: Mutex::new(None),
             io_threads: Arc::new(AtomicUsize::new(0)),
@@ -244,6 +262,17 @@ impl PluginCtx {
         module: &str,
         event: &str,
         payload: &Value,
+        wanted: &dyn Fn() -> bool,
+    ) -> bool {
+        self.emit_or_wait(module, event, payload, wanted, wanted)
+    }
+
+    pub fn emit_or_wait(
+        &self,
+        module: &str,
+        event: &str,
+        payload: &Value,
+        wanted: &dyn Fn() -> bool,
         keep_waiting: &dyn Fn() -> bool,
     ) -> bool {
         if !self.alive() {
@@ -257,9 +286,10 @@ impl PluginCtx {
         let Some(emitter) = emitter else {
             return false;
         };
-        let wanted = || self.alive() && keep_waiting();
+        let wanted = || self.alive() && wanted();
         loop {
-            match emitter.emit_waiting(payload, Instant::now() + STALL_NOTE, &wanted) {
+            match emitter.emit_waiting(payload, Instant::now() + STALL_NOTE, &wanted, keep_waiting)
+            {
                 Emitted::Sent => return true,
                 Emitted::Gone => return false,
                 Emitted::TooLarge => {
@@ -271,6 +301,27 @@ impl PluginCtx {
                 }
             }
         }
+    }
+
+    fn document_io(
+        self: &Arc<Self>,
+        field: &'static str,
+        responder: Responder,
+        job: impl FnOnce(&Arc<PluginCtx>) -> Result<Value, String> + Send + 'static,
+    ) {
+        self.io(responder, move |ctx| {
+            let started = Instant::now();
+            let result = job(ctx);
+            ardia_telemetry::counts::count(field);
+            ardia_telemetry::counts::add(
+                "plugin_v3_document_io_ms",
+                started.elapsed().as_millis() as u64,
+            );
+            if result.is_err() {
+                ardia_telemetry::counts::count("plugin_v3_document_io_errors");
+            }
+            result
+        });
     }
 
     pub fn io(
@@ -360,6 +411,15 @@ pub fn options_arg(args: &[Value], index: usize) -> Map<String, Value> {
         .unwrap_or_default()
 }
 
+fn when_loaded(ctx: &Arc<PluginCtx>, start: fn(&Arc<PluginCtx>)) -> impl FnOnce() + Send + 'static {
+    let ctx = Arc::downgrade(ctx);
+    move || {
+        if let Some(ctx) = ctx.upgrade() {
+            start(&ctx);
+        }
+    }
+}
+
 pub fn modules(
     ctx: &Arc<PluginCtx>,
     pillars: Option<&Arc<super::pillars::Pillars>>,
@@ -375,9 +435,9 @@ pub fn modules(
         secrets::module(ctx),
         clipboard::module(ctx),
         worker::module(ctx),
-        browser::tabs_module_with_watch(ctx, true),
+        browser::tabs_module(ctx),
         browser::browser_module(ctx),
-        state::module_with_watch(ctx, true),
+        state::module(ctx),
         engine::module(ctx),
         cdp::module(ctx),
         shortcuts::module(ctx),
@@ -394,9 +454,9 @@ pub fn worker_modules(ctx: &Arc<PluginCtx>) -> Vec<HostModule> {
         net::module(ctx),
         secrets::module(ctx),
         clipboard::module(ctx),
-        browser::tabs_module_with_watch(ctx, true),
+        browser::tabs_module(ctx),
         browser::browser_module(ctx),
-        state::module_with_watch(ctx, true),
+        state::module(ctx),
         engine::module(ctx),
     ]
 }

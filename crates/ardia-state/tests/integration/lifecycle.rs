@@ -3,6 +3,7 @@ use crate::common::{World, check_invariants, reloaded};
 use ardia_state::actions::{Action, ActionError, GroupPatch, NewTab, Outcome, PageUpdate, Topics};
 use ardia_state::ids::{EntryId, ProfileId, SplitId};
 use ardia_state::model::{LiveItem, Orientation, PageKind, SidebarSide, TabLayout, TabPin};
+use ardia_state::new_tab_home::NewTabHome;
 use ardia_state::persistence::session::{LoadOptions, session_from_doc};
 use ardia_state::settings::{AfterClosingTab, NewTabPosition, SettingsPatch};
 use ardia_state::splits::SplitSide;
@@ -669,6 +670,30 @@ fn auto_hide_and_tab_layout_settings_manage_window_overrides() {
 }
 
 #[test]
+fn choosing_auto_hide_for_every_window_brings_back_the_ones_that_differ() {
+    for (default, chosen) in [(false, false), (false, true), (true, false), (true, true)] {
+        let mut e = Env::new();
+        e.set("autoHideTabs", default);
+        let first = e.win.clone();
+        let second = e.w.open();
+        let gone = e.w.open();
+        e.w.open_tab(&gone, "a.com");
+        e.toggle_sidebar(&first);
+        e.toggle_sidebar(&gone);
+        e.close_win(&gone);
+        e.act(Action::SetAutoHideTabs { hides: chosen });
+        assert_eq!(e.s().settings.auto_hide_tabs, chosen);
+        for window in [&first, &second] {
+            assert_eq!(e.s().windows[window].auto_hide_tabs, None);
+            assert_eq!(e.s().auto_hides_tabs(window.as_str()), chosen);
+        }
+        let closed = e.s().closed.windows.last().expect("the closed window");
+        assert_eq!(closed.window.auto_hide_tabs, None);
+        e.check();
+    }
+}
+
+#[test]
 fn global_setting_writes_clear_overrides_of_closed_windows() {
     let reopen_after = |ov: fn(&mut Env, &WindowId), global: fn(&mut Env)| {
         let mut e = Env::new();
@@ -740,6 +765,58 @@ fn clearing_unpinned_tabs_and_undo_invalidation() {
         let before = e.order();
         e.invalid(Action::UndoClear { window });
         assert_eq!(e.order(), before);
+    }
+
+    type Use = fn(&mut Env, &TabId);
+    let uses: [(&str, Option<Use>); 5] = [
+        ("blank", None),
+        ("navigated", Some(|e, tab| e.navigate(tab, "used.com"))),
+        (
+            "custom New Tab page",
+            Some(|e, tab| {
+                e.set_page(tab, |u| {
+                    u.url = Some("https://home.com".into());
+                    u.new_tab_home = Some(Some(NewTabHome::Committed));
+                });
+            }),
+        ),
+        (
+            "renamed",
+            Some(|e, tab| {
+                e.act(Action::RenameTab {
+                    tab: tab.clone(),
+                    title: Some("Mine".into()),
+                });
+            }),
+        ),
+        (
+            "peeked from",
+            Some(|e, tab| {
+                e.peek("peek.com", Some(tab));
+            }),
+        ),
+    ];
+    for (name, used) in uses {
+        let mut e = Env::new();
+        let window = e.win.clone();
+        let only = e.active();
+        e.navigate(&only, "only.com");
+        e.set_url(&only, "https://only.com");
+        e.act(Action::ClearUnpinned {
+            window: window.clone(),
+        });
+        let replacement = e.active();
+        assert_ne!(replacement, only);
+        if let Some(used) = used {
+            used(&mut e, &replacement);
+        }
+        e.act(Action::UndoClear { window });
+        assert_eq!(e.active(), only, "{name}");
+        let mut kept = vec![only];
+        kept.extend(used.map(|_| replacement));
+        assert_eq!(e.order(), kept, "{name}");
+        assert!(e.s().closed.tabs.is_empty());
+        e.check();
     }
 }
 
@@ -1297,12 +1374,7 @@ fn tabs_at_the_default_page_zoom_follow_it_and_zoomed_sites_keep_theirs() {
     };
     assert_eq!(closed_zooms(&w), [1.0, 1.5]);
     let zoom_of = |w: &World, tab: &TabId| w.state.tab(tab.as_str()).unwrap().zoom;
-    let set_default = |w: &mut World, zoom: f64| {
-        w.act(Action::UpdateSettings {
-            patch: SettingsPatch::new().set("defaultPageZoom", zoom),
-            from_sync: false,
-        })
-    };
+    let set_default = |w: &mut World, zoom: f64| w.set_setting("defaultPageZoom", zoom);
     let changed = set_default(&mut w, 1.25);
     assert!(changed.changes.persists_session());
     assert_eq!(zoom_of(&w, &plain), 1.25);
@@ -1336,10 +1408,7 @@ fn a_pin_parked_at_the_old_default_page_zoom_comes_back_at_the_new_one() {
     let plain = w.open_tab(&win, "plain-pin.com");
     let zoomed = w.open_tab(&win, "zoomed-pin.com");
     for tab in [&plain, &zoomed] {
-        w.act(Action::SetPin {
-            tab: tab.clone(),
-            pin: Some(TabPin::TILE),
-        });
+        w.set_pin(tab, Some(TabPin::TILE));
     }
     w.act(Action::SetZoom {
         tab: zoomed,
@@ -1357,10 +1426,7 @@ fn a_pin_parked_at_the_old_default_page_zoom_comes_back_at_the_new_one() {
         zooms
     };
     assert_eq!(parked_zooms(&w), [1.0, 1.5]);
-    w.act(Action::UpdateSettings {
-        patch: SettingsPatch::new().set("defaultPageZoom", 1.25),
-        from_sync: false,
-    });
+    w.set_setting("defaultPageZoom", 1.25);
     assert_eq!(parked_zooms(&w), [1.25, 1.5]);
     check_invariants(&w.state);
 }
@@ -1509,5 +1575,65 @@ fn a_batch_from_two_windows_keeps_its_order_in_each_window() {
     });
     assert_eq!(e.tab_of(&b1).profile_id, work);
     assert_eq!(regular_in(&e, &work)[..2], [a1, a2]);
+    e.check();
+}
+
+#[test]
+fn collapsed_outer_numbers_each_kept_row_once_including_nested_splits() {
+    for folded in [false, true] {
+        let mut e = Env::new();
+        let [a, b, c, d, f, last] =
+            e.tabs(["a.com", "b.com", "c.com", "d.com", "f.com", "last.com"]);
+        let outer = e.group(&[&a, &b, &c, &d, &f], "Outer");
+        let inner = e.group(&[&b, &c, &d, &f], "Inner");
+        e.split(&[&c, &d], Orientation::Horizontal);
+        if folded {
+            e.collapse(&inner);
+        }
+        e.activate(&f);
+        e.collapse(&outer);
+        e.activate(&d);
+        e.activate(&last);
+        let header = e.index_of(&a);
+        assert_eq!(e.select(header + 1), d);
+        assert_eq!(e.select(header + 2), f);
+        assert_eq!(e.select(header + 3), last);
+        e.check();
+    }
+}
+
+#[test]
+fn collapsed_outer_closes_toward_the_next_visible_row_across_inner_boundaries() {
+    for (setting, index, expected) in [
+        (AfterClosingTab::TabBelow, 2, 3),
+        (AfterClosingTab::TabAbove, 1, 0),
+    ] {
+        let mut e = Env::new();
+        e.set("afterClosingTab", setting);
+        let tabs = e.tabs(["a.com", "b.com", "c.com", "d.com"]);
+        let outer = e.group(&tabs.iter().collect::<Vec<_>>(), "Outer");
+        e.group(&[&tabs[1], &tabs[2]], "Inner");
+        e.collapse(&outer);
+        for tab in &tabs {
+            e.activate(tab);
+        }
+        e.activate(&tabs[index]);
+        e.close(&[&tabs[index]], false);
+        assert_eq!(e.active(), tabs[expected]);
+        e.check();
+    }
+}
+
+#[test]
+fn folding_the_parent_carries_over_rows_kept_in_a_folded_descendant() {
+    let mut e = Env::new();
+    let [a, b, c, d] = e.tabs(["a.com", "b.com", "c.com", "d.com"]);
+    let outer = e.group(&[&a, &b, &c, &d], "Outer");
+    let inner = e.group(&[&b, &c], "Inner");
+    e.activate(&b);
+    e.collapse(&inner);
+    e.activate(&a);
+    e.collapse(&outer);
+    assert_eq!(e.select(e.index_of(&a) + 2), b);
     e.check();
 }

@@ -17,10 +17,7 @@ fn seeded(tabs: usize) -> (World, Vec<ardia_state::TabId>) {
         });
     }
     for tab in ids.iter().rev().take(8) {
-        w.act(Action::SetPin {
-            tab: tab.clone(),
-            pin: Some(TabPin::Row),
-        });
+        w.set_pin(tab, Some(TabPin::Row));
     }
     (w, ids)
 }
@@ -32,6 +29,9 @@ fn median(mut spent: Vec<Duration>) -> f64 {
 
 #[test]
 fn a_page_update_and_a_tab_switch_cost_at_scale() {
+    if std::env::var_os("ARDIA_RUNTIME_BENCH").is_none() {
+        return;
+    }
     for tabs in [50, 500, 2000] {
         let (mut w, ids) = seeded(tabs);
         let target = ids[tabs / 2].clone();

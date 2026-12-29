@@ -4,25 +4,12 @@ import re
 import subprocess
 import tempfile
 import unittest
+from support import ROOT, SOURCE, DESKTOP_SOURCE, method as body
 
-ROOT = Path(__file__).resolve().parents[1]
-SOURCE = ROOT / 'src'
-DESKTOP_SOURCE = SOURCE.parents[1] / 'ardiacore-desktop' / 'src'
 LAYER_SOURCE = SOURCE.parents[1] / 'chromium' / 'src'
 HOST = SOURCE / 'ardia/linux/ac_linux_host.cc'
 FILES = [SOURCE / 'ardia/linux' / f'ac_linux_{name}.cc' for name in ['page_lease', 'security', 'history_zoom', 'theme', 'page_status', 'page_state']]
 FIXTURE = ROOT / 'tests/fixtures/page_state.h'
-
-
-def body(source, signature):
-    start = source.index(signature)
-    brace = source.index('{', start)
-    depth = 1
-    end = brace + 1
-    while depth:
-        depth += (source[end] == '{') - (source[end] == '}')
-        end += 1
-    return source[start:end]
 
 
 PRELUDE = r'''
@@ -54,6 +41,7 @@ namespace ardiacore::linux_contract { inline bool OwnsClaim(const std::string& o
 class ShellHostView;
 struct HostMessageHandler {};
 namespace ardiacore { struct LinuxPageChannel { int detached = 0; static std::map<const content::WebContents*, LinuxPageChannel>& All() { static std::map<const content::WebContents*, LinuxPageChannel> all; return all; } static LinuxPageChannel* FromWebContents(content::WebContents* contents) { return &All()[contents]; } void Detach() { ++detached; } }; inline void TrackLinuxAutofillFocus(content::WebContents*) {} inline void RedeliverLinuxPermissionPrompts(content::WebContents*) {} }
+namespace ardia::desktop { inline void WatchPostedDocuments(content::WebContents*) {} }
 namespace ardia::linux_pip { inline void ClearIntent(content::WebContents*) {} }
 namespace base { template<class F, class... Args> auto BindOnce(F function, Args... args) { return [=]() { function(args...); }; } }
 namespace base { template<class C, class... P, class... Args> auto BindOnce(void (C::*method)(P...), WeakPtr<C> target, Args... args) { return [=]() { if (C* object = target.get()) (object->*method)(args...); }; } }

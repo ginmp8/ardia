@@ -9,6 +9,7 @@ import json
 import os
 import pathlib
 import platform
+import queue
 import re
 import shutil
 import signal
@@ -16,9 +17,14 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import time
 import urllib.request
 import xml.etree.ElementTree as ElementTree
+
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import interruptible
+import runtime_files
 
 HERE = pathlib.Path(__file__).resolve().parent
 APPIMAGE_TOOLS = {
@@ -153,8 +159,8 @@ SONAME_ARCH_PACKAGES = {
     'libbz2.so.1.0': 'bzip2',
     'libz.so.1': 'zlib',
     'libzstd.so.1': 'zstd',
-    'libssl.so.3': 'openssl-3',
-    'libcrypto.so.3': 'openssl-3',
+    'libssl.so.3': 'libssl.so=3-64',
+    'libcrypto.so.3': 'libcrypto.so=3-64',
     'libvulkan.so.1': 'vulkan-icd-loader',
     'libwayland-client.so.0': 'wayland',
     'libsecret-1.so.0': 'libsecret',
@@ -168,7 +174,6 @@ DEB_GPU_LOADED_AT_RUNTIME = ('libegl1', 'libgl1', 'libgl1-mesa-dri', 'libvulkan1
 DEB_CLI_INSTALLER = ('curl',)
 DEB_UPDATER = ('openssl',)
 DEB_RECOMMENDS = ('polkitd | policykit-1', 'pkexec | policykit-1')
-BROWSER_ALTERNATIVES = ('x-www-browser', 'gnome-www-browser')
 RPM_GPU_LOADED_AT_RUNTIME = ('libEGL.so.1()(64bit)', 'libGL.so.1()(64bit)')
 RPM_VULKAN_LOADER = 'libvulkan.so.1'
 RPM_REQUIRES = ('libgtk-3.so.0()(64bit)', 'libsecret-1.so.0()(64bit)', 'liberation-fonts', 'xdg-utils',
@@ -189,6 +194,7 @@ FLATPAK_BRANCH = '26.08'
 FLATHUB = 'https://dl.flathub.org/repo/flathub.flatpakrepo'
 ZYPAK = {'type': 'git', 'url': 'https://github.com/refi64/zypak', 'tag': 'v2025.09', 'commit': '693a71c5ffa80ec9c9ce2ae03b1ccc493c698e53',
          'x-checker-data': {'type': 'git', 'tag-pattern': r'^v([\d.]+)$'}}
+ZYPAK_PATCH = HERE / 'flathub/zypak-bus-wait.patch'
 FLATPAK_SUMMARY = 'Browse with tabs in a sidebar'
 FLATPAK_DESCRIPTION = (
     "Ardia is a web browser with Dia's polish and Arc's sidebar, built on Chromium with Helium's privacy patches and uBlock "
@@ -249,6 +255,7 @@ FLATPAK_FINISH_ARGS = (
     '--talk-name=org.freedesktop.FileManager1',
     '--talk-name=org.freedesktop.ScreenSaver',
     '--system-talk-name=org.freedesktop.UPower',
+    '--system-talk-name=org.freedesktop.GeoClue2',
     '--own-name=org.mpris.MediaPlayer2.chromium.*',
 )
 FLATPAK_IMPORT_FOLDERS = (
@@ -257,9 +264,11 @@ FLATPAK_IMPORT_FOLDERS = (
     'xdg-config/vivaldi', 'xdg-config/vivaldi-snapshot', 'xdg-config/opera', 'xdg-config/net.imput.helium',
     'xdg-config/mozilla/firefox', 'xdg-config/zen', '~/.mozilla/firefox', '~/.librewolf', '~/.zen',
     '~/.var/app/com.google.Chrome/config/google-chrome', '~/.var/app/org.chromium.Chromium/config/chromium',
-    '~/.var/app/com.brave.Browser/config/BraveSoftware/Brave-Browser', '~/.var/app/org.mozilla.firefox/.mozilla/firefox',
+    '~/.var/app/com.brave.Browser/config/BraveSoftware/Brave-Browser', '~/.var/app/com.opera.Opera/config/opera',
+    '~/.var/app/org.mozilla.firefox/.mozilla/firefox',
     '~/.var/app/org.mozilla.firefox/config/mozilla/firefox', '~/.var/app/app.zen_browser.zen/.zen',
     '~/.var/app/app.zen_browser.zen/config/zen', '~/snap/chromium/common/chromium', '~/snap/firefox/common/.mozilla/firefox',
+    '~/snap/opera/current/.config/opera',
 )
 
 
@@ -270,7 +279,7 @@ def deb_version(version):
 
 
 MAIN_DESKTOP_ENTRY = ('[Desktop Entry]\nType=Application\nName=Ardia\nExec=ardia %U\nIcon=ardia\nTerminal=false\n'
-                      'Categories=Network;WebBrowser;\nMimeType=text/html;x-scheme-handler/http;x-scheme-handler/https;\n'
+                      'Categories=Network;WebBrowser;\nMimeType=text/html;application/pdf;x-scheme-handler/http;x-scheme-handler/https;\n'
                       'StartupWMClass=ardia\n')
 WINDOW_CLASSES = {'ardia-little': 'Little Ardia', 'ardia-settings': 'Ardia Settings', 'ardia-import': 'Ardia Import'}
 
@@ -679,7 +688,7 @@ def flatpak_manifest(source, bundle=True, cpu='x64'):
         'command': 'ardia',
         'separate-locales': False,
         'finish-args': [*FLATPAK_FINISH_ARGS, *(f'--filesystem={folder}:ro' for folder in FLATPAK_IMPORT_FOLDERS)],
-        'modules': [{'name': 'zypak', 'sources': [dict(ZYPAK)]}, {
+        'modules': [{'name': 'zypak', 'sources': [dict(ZYPAK), {'type': 'patch', 'path': ZYPAK_PATCH.name}]}, {
             'name': 'ardia',
             'buildsystem': 'simple',
             'build-options': {'no-debuginfo': True, 'strip': False},
@@ -828,11 +837,15 @@ def release_date(version, notes=RELEASE_NOTES):
     return min(built, datetime.datetime.strptime(note['date'], '%Y-%m-%d').replace(tzinfo=datetime.timezone.utc))
 
 
-def write_flatpak_manifest(folder, version, source, screenshots_ref=None, bundle=True, cpu='x64'):
+def write_flatpak_manifest(folder, version, source, screenshots_ref=None, bundle=True, cpu='x64', fast_repo=False):
     rpm_version(version)
     folder.mkdir(parents=True, exist_ok=True)
     manifest = folder / f'{FLATPAK_ID}.json'
-    manifest.write_text(json.dumps(flatpak_manifest(source, bundle, cpu), indent=2) + '\n')
+    shutil.copyfile(ZYPAK_PATCH, folder / ZYPAK_PATCH.name)
+    data = flatpak_manifest(source, bundle, cpu)
+    if fast_repo:
+        data['build-options'] = {'no-debuginfo': True}
+    manifest.write_text(json.dumps(data, indent=2) + '\n')
     (folder / f'{FLATPAK_ID}.metainfo.xml').write_text(flatpak_metainfo(version, release_date(version), screenshots_ref))
     (folder / 'cobalt.ini').write_text(COBALT_INI)
     (folder / 'flathub.json').write_text(json.dumps({'only-arches': [RPM_ARCH[check_cpu(cpu)]]}, indent=2) + '\n')
@@ -871,6 +884,38 @@ def process_running(pid):
         return False
 
 
+def read_lines(stream, lines):
+    end = None
+    try:
+        with stream:
+            for line in stream:
+                lines.put(line)
+    except BaseException as error:
+        end = error
+    lines.put(end)
+
+
+def timed_lines(stream):
+    lines = queue.SimpleQueue()
+    threading.Thread(target=read_lines, args=(stream, lines), daemon=True).start()
+    while True:
+        try:
+            line = lines.get(timeout=0.2)
+        except queue.Empty:
+            continue
+        if line is None:
+            return
+        if isinstance(line, BaseException):
+            raise line
+        yield line
+
+
+def wait_for_exit(process):
+    while process.poll() is None:
+        with contextlib.suppress(subprocess.TimeoutExpired):
+            process.wait(timeout=0.2)
+
+
 def stop_flatpak_builder(builder, timeout=10):
     tree = process_tree(builder.pid)
     for signal_number in (signal.SIGTERM, signal.SIGKILL):
@@ -887,7 +932,7 @@ def stop_flatpak_builder(builder, timeout=10):
                 pass
         if builder.returncode is not None and not any(map(process_running, tree[1:])):
             return
-    builder.wait()
+    wait_for_exit(builder)
 
 
 def run_flatpak_builder(command):
@@ -895,18 +940,15 @@ def run_flatpak_builder(command):
     lines = []
     builder = subprocess.Popen(command, stdout=subprocess.PIPE, text=True)
     try:
-        for line in builder.stdout:
+        for line in timed_lines(builder.stdout):
             lines.append(line)
             if FLATPAK_BUILDER_PROGRESS.match(line):
                 print(f'flatpak-builder: {line.rstrip()}', file=sys.stderr, flush=True)
-        builder.wait()
+        wait_for_exit(builder)
     except BaseException:
         stop_flatpak_builder(builder)
-        sys.stderr.write(''.join(lines))
-        sys.stderr.flush()
+        interruptible.write(sys.stderr, ''.join(lines))
         raise
-    finally:
-        builder.stdout.close()
     output = ''.join(lines)
     if builder.returncode != 0:
         sys.stderr.write(output)
@@ -915,7 +957,7 @@ def run_flatpak_builder(command):
     print(f'flatpak-builder: done in {time.monotonic() - started:.1f}s', file=sys.stderr, flush=True)
 
 
-def build_flatpak_from_source(source, destination, version, work=None, screenshots_ref=None, bundle=True, cpu='x64'):
+def build_flatpak_from_source(source, destination, version, work=None, screenshots_ref=None, bundle=True, cpu='x64', fast_repo=False):
     arch = RPM_ARCH[check_cpu(cpu)]
     for tool in ('flatpak', 'flatpak-builder'):
         if shutil.which(tool) is None:
@@ -930,7 +972,9 @@ def build_flatpak_from_source(source, destination, version, work=None, screensho
         with flatpak_state_lock(state_dir):
             manifest_folder = state_dir / 'manifest'
             shutil.rmtree(manifest_folder, ignore_errors=True)
-            manifest = write_flatpak_manifest(manifest_folder, version, source, screenshots_ref, cpu=cpu)
+            manifest = write_flatpak_manifest(manifest_folder, version, source, screenshots_ref, cpu=cpu, fast_repo=fast_repo)
+            if fast_repo:
+                subprocess.run(['ostree', f'--repo={repo}', 'init', '--mode=bare-user-only'], check=True)
             subprocess.run(['flatpak', 'remote-add', '--user', '--if-not-exists', 'flathub', FLATHUB], check=True)
             run_flatpak_builder([*bus, 'flatpak-builder', f'--arch={arch}', '--user', '--install-deps-from=flathub', '--disable-rofiles-fuse', '--force-clean', '--default-branch=stable',
                                  '--rebuild-on-sdk-change', f'--state-dir={state_dir}', f'--repo={repo}', str(folder / 'build'), str(manifest)])
@@ -955,11 +999,28 @@ def build_flatpak_from_dir(root, destination, version, work=None, screenshots_re
     return build_flatpak_from_source({'dir': str(root)}, destination, version, work=work, screenshots_ref=screenshots_ref, cpu=cpu)
 
 
-def export_flatpak_repo_from_dir(root, repo, version, screenshots_ref=None, cpu='x64'):
+def export_flatpak_repo_from_dir(root, repo, version, screenshots_ref=None, cpu='x64', fast=False):
     root = pathlib.Path(root).resolve()
     repo = pathlib.Path(repo).absolute()
     repo.parent.mkdir(parents=True, exist_ok=True)
-    return build_flatpak_from_source({'dir': str(root)}, repo, version, work=repo.parent, screenshots_ref=screenshots_ref, bundle=False, cpu=cpu)
+    return build_flatpak_from_source({'dir': str(root)}, repo, version, work=repo.parent, screenshots_ref=screenshots_ref, bundle=False, cpu=cpu, fast_repo=fast)
+
+
+def build_parallel_bundle(command, repo, destination, arch, scratch):
+    encoder = scratch / 'flatpak-xz.so'
+    subprocess.run(['cc', '-shared', '-fPIC', HERE / 'flatpak-xz.c', '-llzma', '-o', encoder], check=True)
+    ref = f'app/{FLATPAK_ID}/{arch}/stable'
+    expected = subprocess.check_output(['ostree', f'--repo={repo}', 'rev-parse', ref])
+    subprocess.run(command, check=True, stdout=subprocess.DEVNULL, env=dict(os.environ, LD_PRELOAD=str(encoder)))
+    user = scratch / 'user'
+    env = dict(os.environ, HOME=str(scratch), FLATPAK_USER_DIR=str(user), XDG_DATA_HOME=str(scratch / 'data'))
+    subprocess.run(['flatpak', 'install', '--user', '--bundle', '--noninteractive', '--no-deps', '--no-related', destination],
+                   env=env, check=True)
+    installed = subprocess.check_output(['flatpak', 'info', '--user', '--show-commit', f'--arch={arch}', FLATPAK_ID, 'stable'], env=env)
+    if installed != expected:
+        raise ValueError(f'installed {ref} differs from the export')
+    subprocess.run(['ostree', f'--repo={user / "repo"}', 'fsck', '--quiet'], check=True)
+    print(f'Verified parallel XZ bundle for {ref} at {installed.decode().strip()}', file=sys.stderr)
 
 
 def bundle_flatpak_repo(repo, destination, cpu='x64'):
@@ -970,8 +1031,17 @@ def bundle_flatpak_repo(repo, destination, cpu='x64'):
     destination = pathlib.Path(destination).absolute()
     destination.parent.mkdir(parents=True, exist_ok=True)
     started = time.monotonic()
-    subprocess.run(['flatpak', 'build-bundle', f'--arch={arch}', f'--runtime-repo={FLATHUB}', str(repo), str(destination), FLATPAK_ID, 'stable'],
-                   check=True, stdout=subprocess.DEVNULL)
+    command = ['flatpak', 'build-bundle', f'--arch={arch}', f'--runtime-repo={FLATHUB}', str(repo), str(destination), FLATPAK_ID, 'stable']
+    if os.environ.get('ARDIA_FLATPAK_PARALLEL_XZ') == '1':
+        try:
+            with tempfile.TemporaryDirectory(prefix='ardia-bundle-') as scratch:
+                build_parallel_bundle(command, repo, destination, arch, pathlib.Path(scratch))
+        except (OSError, subprocess.CalledProcessError, ValueError) as error:
+            print(f'Parallel XZ unavailable ({error}), retrying with stock flatpak', file=sys.stderr)
+            destination.unlink(missing_ok=True)
+            subprocess.run(command, check=True, stdout=subprocess.DEVNULL)
+    else:
+        subprocess.run(command, check=True, stdout=subprocess.DEVNULL)
     print(f'flatpak build-bundle: done in {time.monotonic() - started:.1f}s', file=sys.stderr)
     return destination
 
@@ -1023,9 +1093,14 @@ def mksquashfs_command(mksquashfs, app, destination, offset, fast=False):
 
 def build_appimage(root, destination, tools=None, fast=False, cpu='x64'):
     tools = tools or appimage_tools(cpu=cpu)
+    runtime_files.check_page_sizes([pathlib.Path(tools['runtime'])], cpu)
     with tempfile.TemporaryDirectory(prefix='ardia-appimage-') as scratch:
         app = pathlib.Path(scratch) / 'AppDir'
         shutil.copytree(root, app, symlinks=True, ignore=shutil.ignore_patterns('install.sh', 'apparmor.d', 'polkit-1'))
+        policy = pathlib.Path('share/polkit-1/actions/dev.ardia.linux.policy')
+        (app / policy).parent.mkdir(parents=True)
+        (app / policy).write_text(without_update_action((root / policy).read_text()))
+        (app / policy).chmod(0o644)
         (app / 'lib/ardia/chrome-sandbox').unlink(missing_ok=True)
         (app / 'AppRun').symlink_to('lib/ardia/ardia-launch')
         (app / 'ardia.desktop').write_text(desktop_entry(root / 'share/applications/ardia.desktop', 'AppRun'))
@@ -1130,4 +1205,4 @@ def main():
 
 
 if __name__ == '__main__':
-    main()
+    interruptible.run(main)

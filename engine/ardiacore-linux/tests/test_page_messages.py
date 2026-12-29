@@ -4,10 +4,8 @@ import re
 import subprocess
 import tempfile
 import unittest
+from support import ROOT, SOURCE, DESKTOP_SOURCE
 
-ROOT = Path(__file__).resolve().parents[1]
-SOURCE = ROOT / 'src'
-DESKTOP_SOURCE = SOURCE.parents[1] / 'ardiacore-desktop' / 'src'
 FILES = [SOURCE / 'ardia/linux' / f'ac_linux_{name}.cc' for name in ['page_messages', 'link_gesture', 'link_tabs', 'page_evaluation']]
 FIXTURE = ROOT / 'tests/fixtures/page_state.h'
 
@@ -46,6 +44,16 @@ class PageMessageTests(unittest.TestCase):
 
     def test_a_subframe_press_is_kept_per_origin_bounded_and_reset_with_the_page(self):
         self.run_case('trusted-inputs')
+
+    def test_a_closing_page_lets_go_of_its_drag_target(self):
+        channel = (SOURCE / 'ardia/linux/ac_linux_page_channel.cc').read_text()
+        track = channel[channel.index('class LinuxPageDropTrack : public'):]
+        track = track[:track.index('\n};\n')]
+        self.assertEqual(track.count('delete this;'), 1)
+        self.assertIn('void OnWindowDestroying(aura::Window*) override { Detach(); }', track)
+        self.assertIn('delete this;', track[track.index('void OnWindowDestroyed(aura::Window*) override {'):])
+        gone = channel[channel.index('void LinuxPageChannel::WebContentsDestroyed() {'):]
+        self.assertIn('if (drop_track_) drop_track_->Detach();', gone[:gone.index('\n}\n')])
 
     def test_a_new_primary_page_forgets_presses_before_greeting_its_frames(self):
         channel = (SOURCE / 'ardia/linux/ac_linux_page_channel.cc').read_text()
@@ -153,8 +161,27 @@ class PageMessageTests(unittest.TestCase):
         self.assertIn('if (site && !sent && weak', peek)
         self.assertIn('.Set("url", url).Set("reason", reason).Set("follow", true)', channel)
         detach = channel[channel.index('void LinuxPageChannel::Detach() {'):channel.index('bool LinuxPageChannel::PeeksOtherSites() const')]
+        self.assertIn('Gate().Forget(surface_);', detach)
         self.assertIn('Call(main, "peekConfig", Json(base::Value(Options().PeekConfig())));', detach)
         self.assertIn('*type == LinuxPageMessageKind::kPeek ? budget->link_click : budget->budget', channel)
+
+    def test_peek_config_updates_link_keys_and_channel_guards_optional_hooks(self):
+        self.run_case('link-keys-config')
+        channel = (SOURCE / 'ardia/linux/ac_linux_page_channel.cc').read_text()
+        configure = channel[channel.index('base::DictValue ConfigureLinuxPageLinks('):]
+        configure = configure[:configure.index('\n}\n')]
+        self.assertIn('if (Options().ApplyLinkKeys(args)) PushOptionsToChannels();', configure)
+        self.assertIn('return Options().LinkKeysConfig();', configure)
+        theme = channel[channel.index('case LinuxPageMessageKind::kTheme:'):channel.index('void LinuxPageChannel::Follow(')]
+        self.assertIn('if (!hooks_->theme) return;', theme)
+        refresh = channel[channel.index('void LinuxPageChannel::DidChangeThemeColor() {'):]
+        self.assertIn('Call(GetWebContents().GetPrimaryMainFrame(), "resampleTheme", "{}")', refresh[:refresh.index('\n}')])
+        scroll = channel[channel.index('case LinuxPageMessageKind::kScroll:'):channel.index('case LinuxPageMessageKind::kLinkDrop:')]
+        self.assertIn('if (auto emit = hooks_->emit) {', scroll)
+        drop = channel[channel.index('void LinuxPageChannel::LinkDrop('):channel.index('void LinuxPageChannel::Watch(')]
+        self.assertIn('if (auto emit = hooks_->emit) {', drop)
+        peek = channel[channel.index('void LinuxPageChannel::Peek('):channel.index('base::CallbackListSubscription LinuxPageChannel::AddPageVideoListener')]
+        self.assertIn('const bool sent = emit && emit.Run("openWindow", base::Value(std::move(open)));', peek)
 
 
 if __name__ == '__main__':

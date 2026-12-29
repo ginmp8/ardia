@@ -1,5 +1,7 @@
 use super::super::discovery::Found;
 use super::super::grants;
+use super::super::hot_reload::loaded::Loaded;
+use super::super::manifest::ManifestV3;
 use super::{Manager, Running};
 
 pub(super) struct Entry {
@@ -8,9 +10,26 @@ pub(super) struct Entry {
     pub(super) failure: Option<String>,
     pub(super) unsaved: Vec<String>,
     pub(super) announced: bool,
+    pub(super) loaded: Loaded,
 }
 
 impl Entry {
+    pub(super) fn new(found: Found, announced: bool) -> Entry {
+        Entry {
+            found,
+            running: None,
+            failure: None,
+            unsaved: Vec::new(),
+            announced,
+            loaded: Loaded::default(),
+        }
+    }
+
+    pub(super) fn stop(&mut self) -> Option<Running> {
+        self.loaded = Loaded::default();
+        self.running.take()
+    }
+
     pub(super) fn problems(&self) -> Vec<String> {
         let mut problems = self
             .found
@@ -36,6 +55,13 @@ impl Entry {
 }
 
 impl Manager {
+    pub(in super::super) fn loaded(&self, id: &str) -> Option<(Loaded, Option<ManifestV3>)> {
+        let plugins = self.plugins.lock();
+        let entry = plugins.get(id)?;
+        let found = entry.found.manifest.as_ref().ok().cloned();
+        Some((entry.loaded.clone(), found))
+    }
+
     pub(super) fn write_book<T>(&self, change: impl FnOnce(&mut grants::GrantBook) -> T) -> T {
         self.write_book_at(change).0
     }
@@ -63,6 +89,19 @@ impl Manager {
 
     pub(super) fn wants_to_run(&self, id: &str) -> bool {
         !self.refuses_in_safe_mode() && self.effective(id).is_some_and(|grant| grant.enabled)
+    }
+
+    pub(super) fn refresh_official_approval(
+        &self,
+        id: &str,
+        manifest: &ManifestV3,
+        verified_official: bool,
+    ) {
+        if verified_official
+            && let Err(problem) = self.write_book(|book| book.refresh_official_approved(manifest))
+        {
+            log::warn!(target: "ardia_app::plugins::v3", "{id}: couldn't refresh official approval: {problem}");
+        }
     }
 }
 

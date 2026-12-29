@@ -75,19 +75,29 @@ impl PlatformTextSystem for ShapedLines {
 }
 
 fn shaped_in_simplified_chinese(shown: Pane, prepare: impl FnOnce(&MockUiHost)) -> Vec<String> {
+    shaped_after(|cx| {
+        pane(cx, shown, |host| {
+            choose_simplified_chinese(host);
+            prepare(host);
+        });
+    })
+}
+
+fn choose_simplified_chinese(host: &MockUiHost) {
+    host.dispatch(Action::UpdateSettings {
+        patch: SettingsPatch::new().set("language", "zh-Hans"),
+        from_sync: false,
+    });
+}
+
+fn shaped_after(show: impl FnOnce(&mut TestAppContext)) -> Vec<String> {
     let shaped = Arc::new(ShapedLines {
         noop: NoopTextSystem::new(),
         lines: Mutex::default(),
     });
     let mut cx =
         TestAppContext::build_with_text_system(TestDispatcher::new(0), None, shaped.clone());
-    pane(&mut cx, shown, |host| {
-        host.dispatch(Action::UpdateSettings {
-            patch: SettingsPatch::new().set("language", "zh-Hans"),
-            from_sync: false,
-        });
-        prepare(host);
-    });
+    show(&mut cx);
     cx.quit();
     crate::i18n::set(crate::i18n::Locale::English);
     std::mem::take(&mut *shaped.lines.lock().expect("the shaped lines"))
@@ -110,6 +120,50 @@ fn assert_reads(lines: &[String], chinese: &[&str], english: &[&str]) {
 }
 
 #[test]
+fn the_import_headings_read_in_simplified_chinese() {
+    use super::import_steps::{click, open, two_profiles};
+    use crate::import::{PROFILES_NOTE, PROFILES_TITLE};
+    let lines = shaped_after(|cx| {
+        let (host, handle) = open(cx, two_profiles());
+        choose_simplified_chinese(&host);
+        click(cx, handle, "import-start");
+    });
+    assert_reads(
+        &lines,
+        &[
+            "选择要导入的个人资料",
+            "第一个会并入你选中的 Ardia 个人资料，其余会分别创建为新的个人资料。",
+        ],
+        &[PROFILES_TITLE, PROFILES_NOTE],
+    );
+}
+
+#[test]
+fn an_incomplete_import_reads_in_simplified_chinese() {
+    use super::import_steps::{click, open, two_profiles};
+    use crate::import::{INCOMPLETE_SUBTITLE, INCOMPLETE_TITLE};
+    let lines = shaped_after(|cx| {
+        let (host, handle) = open(cx, two_profiles());
+        choose_simplified_chinese(&host);
+        click(cx, handle, "import-start");
+        click(cx, handle, "import-start");
+        let mut progress = host.import_progress().expect("a run");
+        for stage in &mut progress.stages {
+            stage.state = crate::host_data::StageState::Failed("damaged".into());
+        }
+        progress.finished = true;
+        host.set_import_progress(Some(progress));
+        cx.executor().advance_clock(crate::import::DONE_DELAY * 2);
+        cx.run_until_parked();
+    });
+    assert_reads(
+        &lines,
+        &["导入不完整", "部分数据未能导入。"],
+        &[INCOMPLETE_TITLE, INCOMPLETE_SUBTITLE],
+    );
+}
+
+#[test]
 fn the_shortcuts_command_list_reads_in_simplified_chinese() {
     let lines = shaped_in_simplified_chinese(Pane::Shortcuts, |_| {});
     assert_reads(
@@ -118,7 +172,8 @@ fn the_shortcuts_command_list_reads_in_simplified_chinese() {
             "新建标签页",
             "新建窗口",
             "重新打开关闭的标签页",
-            "无",
+            "打开命令栏",
+            "—",
             "切换到最近使用的标签页，并显示页面预览。",
         ],
         &[
@@ -154,7 +209,7 @@ fn the_automation_pane_reads_in_simplified_chinese() {
             "暂无实时文件夹",
             "已连接的账户",
             "链接路由",
-            "规则",
+            "暂无规则",
             "测试链接",
             "粘贴链接，例如 github.com/ardia",
         ],

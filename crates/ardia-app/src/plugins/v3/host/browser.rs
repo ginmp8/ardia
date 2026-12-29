@@ -1,3 +1,5 @@
+mod documents;
+
 use crate::plugins::v3::host::state::window_visible;
 use std::collections::HashMap;
 use std::sync::{Arc, Weak};
@@ -14,7 +16,7 @@ use super::{PluginCtx, STOPPED, options_arg, text_arg};
 pub const TABS: &str = "ardia/tabs";
 pub const BROWSER: &str = "ardia/browser";
 pub const MAX_URL_BYTES: usize = 8 * 1024;
-pub const TAB_INFO: &str = "{ id: string; windowId: string; url: string; title: string; profile: string; profileName: string; space: string; loading: boolean; active: boolean; pinned: boolean; pinKind: \"tile\" | \"row\" | null; homeUrl: string | null; groupId: string | null; splitId: string | null; order: number | null; favicon: string | null; audible: boolean; muted: boolean; discarded: boolean; asleep: boolean; unloaded: boolean; canGoBack: boolean; canGoForward: boolean; unreadCount: number; lastActiveAt: number; private: boolean }";
+pub const TAB_INFO: &str = "{ id: string; windowId: string; url: string; title: string; profile: string; profileName: string; space: string; loading: boolean; active: boolean; pinned: boolean; pinKind: \"tile\" | \"row\" | null; homeUrl: string | null; groupId: string | null; splitId: string | null; order: number | null; favicon: string | null; icon: string | null; tileLetters: string | null; audible: boolean; muted: boolean; discarded: boolean; asleep: boolean; unloaded: boolean; canGoBack: boolean; canGoForward: boolean; unreadCount: number; lastActiveAt: number; private: boolean }";
 pub const CONTROL_METHODS: &[&str] = &[
     "tabs.list",
     "tabs.get",
@@ -33,33 +35,13 @@ pub const CONTROL_METHODS: &[&str] = &[
     "bookmarks.tree",
     "history.search",
 ];
-pub const PAGE_METHODS: &[&str] = &[
-    "tabs.snapshot",
-    "tabs.pageDelta",
-    "tabs.networkDelta",
-    "tabs.act",
-    "tabs.waitSettled",
-    "tabs.hitTest",
-    "tabs.click",
-    "tabs.screenshot",
-    "tabs.diagnostics",
-    "tabs.input",
-    "tabs.setInterceptors",
-    "tabs.getInterceptors",
-    "tabs.answerDialog",
-    "offscreen",
-];
 
-pub fn call_refusal(method: &str, cdp: bool) -> Option<String> {
-    call_refusal_for(method, cdp, true, true)
-}
-
-pub fn call_refusal_for(
-    method: &str,
-    _cdp: bool,
-    _extensions: bool,
-    _subprocesses: bool,
-) -> Option<String> {
+pub fn call_refusal(method: &str) -> Option<String> {
+    if crate::control_ops::debug::socket_only(method) {
+        return Some(format!(
+            "{method} answers only the control socket, never a plugin"
+        ));
+    }
     if !CONTROL_METHODS.contains(&method) && crate::control_ops::table::find(method).is_none() {
         return Some(format!("{method} isn't a known control method"));
     }
@@ -96,6 +78,8 @@ pub struct TabInfo {
     pub split_id: Option<String>,
     pub order: Option<usize>,
     pub favicon: Option<String>,
+    pub icon: Option<String>,
+    pub tile_letters: Option<String>,
     pub audible: bool,
     pub muted: bool,
     pub discarded: bool,
@@ -127,6 +111,8 @@ impl TabInfo {
             "splitId": self.split_id,
             "order": self.order,
             "favicon": self.favicon,
+            "icon": self.icon,
+            "tileLetters": self.tile_letters,
             "audible": self.audible,
             "muted": self.muted,
             "discarded": self.discarded,
@@ -173,6 +159,11 @@ fn tab_info_with_order(state: &BrowserState, tab: &TabId, order: Option<usize>) 
         split_id: state.split_of(found.id.as_str()).map(|s| s.id.to_string()),
         order,
         favicon: found.favicon.clone(),
+        icon: found
+            .custom_icon
+            .clone()
+            .filter(|icon| ardia_state::tile_letters::picked_icon(Some(icon))),
+        tile_letters: found.tile_letters.clone(),
         audible: found.live.audible,
         muted: found.muted,
         discarded: found.live.discarded,
@@ -469,10 +460,6 @@ pub fn plugin_openable_url(url: &str) -> Result<String, String> {
     }
 }
 
-pub fn plugin_may_open(url: &str) -> bool {
-    plugin_openable_url(url).is_ok()
-}
-
 #[cfg(test)]
 fn checked_url(args: &[Value]) -> Result<String, String> {
     let url = text_arg(args, 0, "url")?;
@@ -601,13 +588,8 @@ fn restore_layout(
 }
 
 pub fn tabs_module(ctx: &Arc<PluginCtx>) -> HostModule {
-    tabs_module_with_watch(ctx, true)
-}
-
-pub fn tabs_module_with_watch(ctx: &Arc<PluginCtx>, watch: bool) -> HostModule {
-    if watch {
-        watch_tabs(ctx);
-    }
+    let save_ctx = Arc::clone(ctx);
+    let type_ctx = Arc::clone(ctx);
     let active_ctx = Arc::clone(ctx);
     let list_ctx = Arc::clone(ctx);
     let open_ctx = Arc::clone(ctx);
@@ -617,6 +599,7 @@ pub fn tabs_module_with_watch(ctx: &Arc<PluginCtx>, watch: bool) -> HostModule {
     let restore_ctx = Arc::clone(ctx);
     let layout_ctx = Arc::clone(ctx);
     HostModule::new(TABS)
+        .on_first_load(super::when_loaded(ctx, watch_tabs))
         .doc("The active tab, full tab layout metadata, and live tab events.")
         .sync_fn(
             "active",
@@ -645,6 +628,17 @@ pub fn tabs_module_with_watch(ctx: &Arc<PluginCtx>, watch: bool) -> HostModule {
                 });
                 Ok(Value::Array(tabs.iter().map(TabInfo::to_json).collect()))
             },
+        )
+        .async_fn(
+            "saveDocument",
+            Signature::new().param("tabId", "string").param("destPath", "string")
+                .returns("{ path: string; source: \"file\" | \"network\" | \"cdp\"; mimeType: string | null; bytes: number }"),
+            move |args, reply| save_ctx.document_io("plugin_v3_save_document", reply, move |ctx| documents::save_document(ctx, &args)),
+        )
+        .async_fn(
+            "contentType",
+            Signature::new().param("tabId", "string").returns("{ mimeType: string | null; url: string }"),
+            move |args, reply| type_ctx.document_io("plugin_v3_content_type", reply, move |ctx| documents::content_type(ctx, &args)),
         )
         .async_fn(
             "open",
@@ -806,7 +800,6 @@ pub(crate) fn prepare_browser_call(
     method: &str,
     params: Value,
     state: Option<&BrowserState>,
-    cdp: bool,
     private_windows: bool,
 ) -> Result<Value, String> {
     let effective = super::super::grants::Effective {
@@ -816,20 +809,17 @@ pub(crate) fn prepare_browser_call(
         private_windows,
         ..Default::default()
     };
-    prepare_browser_call_for(method, params, state, cdp, &effective)
+    prepare_browser_call_for(method, params, state, &effective)
 }
 
 pub(crate) fn prepare_browser_call_for(
     method: &str,
     mut params: Value,
     state: Option<&BrowserState>,
-    cdp: bool,
     effective: &super::super::grants::Effective,
 ) -> Result<Value, String> {
     let private_windows = effective.private_windows;
-    if let Some(refusal) =
-        call_refusal_for(method, cdp, effective.extensions, effective.subprocesses)
-    {
+    if let Some(refusal) = call_refusal(method) {
         return Err(refusal);
     }
     if matches!(method, "windows.get" | "windows.focus") {
@@ -917,7 +907,6 @@ pub fn browser_module(ctx: &Arc<PluginCtx>) -> HostModule {
                     &method,
                     args.get(1).cloned().unwrap_or(json!({})),
                     state.as_deref(),
-                    true,
                     &call_ctx.effective,
                 ) {
                     Ok(params) => params,
@@ -991,23 +980,37 @@ mod tests {
     use super::*;
     use ardia_state::windows::WindowKind;
 
+    const PAGE_METHODS: &[&str] = &[
+        "tabs.snapshot",
+        "tabs.pageDelta",
+        "tabs.networkDelta",
+        "tabs.act",
+        "tabs.waitSettled",
+        "tabs.hitTest",
+        "tabs.click",
+        "tabs.screenshot",
+        "tabs.diagnostics",
+        "tabs.input",
+        "tabs.setInterceptors",
+        "tabs.getInterceptors",
+        "tabs.answerDialog",
+        "offscreen",
+    ];
+
     #[test]
     fn browser_call_allows_known_control_methods_and_rejects_unknown_ones() {
-        assert_eq!(call_refusal("tabs.list", false), None);
-        assert_eq!(call_refusal("splits.list", false), None);
-        assert_eq!(call_refusal("settings.get", false), None);
-        for method in PAGE_METHODS {
-            assert_eq!(call_refusal(method, false), None, "{method}");
-            assert_eq!(call_refusal(method, true), None, "{method}");
+        for method in [
+            "tabs.list",
+            "splits.list",
+            "settings.get",
+            "extensions.install",
+            "downloads.open",
+        ]
+        .iter()
+        .chain(PAGE_METHODS)
+        {
+            assert_eq!(call_refusal(method), None, "{method}");
         }
-        assert_eq!(
-            call_refusal_for("extensions.install", false, false, false),
-            None
-        );
-        assert_eq!(
-            call_refusal_for("downloads.open", false, false, false),
-            None
-        );
         let incog = ProfileId::incognito(&WindowId::new("w1"), &ProfileId::default_profile());
         assert!(checked_profile(Some(incog.as_str()), false).is_err());
         assert!(checked_profile(Some(incog.as_str()), true).is_ok());
@@ -1016,15 +1019,24 @@ mod tests {
                 "history.search",
                 json!({ "profile": incog.as_str() }),
                 None,
-                false,
                 &crate::plugins::v3::grants::Effective::default(),
             )
             .is_err()
         );
         assert!(
-            call_refusal("eval_command", true)
-                .is_some_and(|why| why.contains("known control method"))
+            call_refusal("eval_command").is_some_and(|why| why.contains("known control method"))
         );
+        let private_rows = call_refusal("debug.windows");
+        assert!(private_rows.is_some_and(|why| why.contains("only the control socket")));
+        for granted in [false, true] {
+            let effective = crate::plugins::v3::grants::Effective {
+                private_windows: granted,
+                ..Default::default()
+            };
+            assert!(
+                prepare_browser_call_for("debug.windows", json!({}), None, &effective).is_err()
+            );
+        }
     }
 
     #[test]
@@ -1081,7 +1093,7 @@ mod tests {
             "search words",
         ] {
             assert!(
-                !plugin_may_open(fixed_up),
+                plugin_openable_url(fixed_up).is_err(),
                 "{fixed_up} resolves to a local, privileged or non-web destination"
             );
             assert!(checked_url(&[json!(fixed_up)]).is_err(), "{fixed_up}");
@@ -1095,7 +1107,11 @@ mod tests {
             ("example.com", "https://example.com"),
             ("example.com/path?q=1", "https://example.com/path?q=1"),
         ] {
-            assert!(plugin_may_open(allowed), "{allowed} should be allowed");
+            assert_eq!(
+                plugin_openable_url(allowed).as_deref(),
+                Ok(expected),
+                "{allowed}"
+            );
             assert!(!disallowed_url(allowed), "{allowed} should be allowed");
             assert_eq!(
                 checked_url(&[json!(allowed)]).as_deref(),
@@ -1254,5 +1270,89 @@ mod tests {
         assert!(gone.unloaded, "an unloaded Top App reads as unloaded");
         assert_eq!(gone.to_json()["unloaded"], json!(true));
         assert!(TAB_INFO.contains("asleep: boolean; unloaded: boolean"));
+    }
+
+    #[test]
+    fn a_tab_carries_the_icon_and_letters_picked_for_it() {
+        let store = ardia_state::BrowserStore::in_memory(
+            BrowserState::default(),
+            ardia_state::IdGen::with_launch("tab-icon"),
+        );
+        let window = store
+            .dispatch(Action::OpenWindow {
+                kind: WindowKind::Main,
+                profile: None,
+                url: Some("https://mail.example/".into()),
+                frame: None,
+            })
+            .unwrap()
+            .window
+            .unwrap();
+        let tab = store
+            .snapshot()
+            .active_tab(window.as_str())
+            .unwrap()
+            .id
+            .clone();
+        let shown = |action: Action| {
+            store.dispatch(action).unwrap();
+            let sent = tab_info(&store.snapshot(), &tab).unwrap().to_json();
+            (sent["icon"].clone(), sent["tileLetters"].clone())
+        };
+        let icon = |icon: Option<&str>| Action::SetTabIcon {
+            tab: tab.clone(),
+            icon: icon.map(str::to_owned),
+        };
+        let letters = Action::SetTileLetters {
+            tab: tab.clone(),
+            letters: Some("GM".into()),
+        };
+        assert_eq!(shown(icon(None)), (json!(null), json!(null)));
+        let star = json!("symbol:star");
+        assert_eq!(shown(icon(star.as_str())), (star.clone(), json!(null)));
+        assert_eq!(shown(letters), (star, json!("GM")));
+        let no_icon = Some(ardia_state::tile_letters::NO_ROW_ICON);
+        assert_eq!(shown(icon(no_icon)), (json!(null), json!("GM")));
+        let sent = tab_info(&store.snapshot(), &tab).unwrap().to_json();
+        for field in sent.as_object().unwrap().keys() {
+            assert!(TAB_INFO.contains(&format!(" {field}: ")), "{field}");
+        }
+        assert_eq!(
+            TAB_INFO.matches(": ").count(),
+            sent.as_object().unwrap().len()
+        );
+    }
+
+    #[test]
+    fn the_tab_widgets_read_only_fields_that_a_tab_carries() {
+        let fields = |kind: &str| -> Vec<(String, String)> {
+            kind.trim_matches(['{', '}', ' '])
+                .split("; ")
+                .filter_map(|field| field.split_once(": "))
+                .map(|(name, kind)| (name.trim_end_matches('?').to_owned(), kind.to_owned()))
+                .collect()
+        };
+        let sent = fields(TAB_INFO);
+        let widgets = ardia_ui::shell_widgets::ardia_widgets();
+        let own = ["selected", "hoverable", "width", "depth", "actions"];
+        for name in [
+            "PinnedTile",
+            "TabRow",
+            "StripTab",
+            "PinnedFolder",
+            "TabHoverCard",
+        ] {
+            let props = widgets.get(name).unwrap().props_type();
+            let props = props.split("; actions?").next().unwrap();
+            let member = props.strip_prefix("{ members?: Array<");
+            let read = fields(member.map_or(props, |tab| tab.split_once(">;").unwrap().0));
+            assert!(read.iter().any(|(field, _)| field == "icon"), "{name}");
+            for field in read
+                .iter()
+                .filter(|(field, _)| !own.contains(&field.as_str()))
+            {
+                assert!(sent.contains(field), "{name} reads {field:?}");
+            }
+        }
     }
 }

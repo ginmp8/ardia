@@ -15,26 +15,15 @@ same_repo_files() {
   done
 }
 
+source /install-test-deps.sh rpm
 if command -v zypper >/dev/null; then
   family=zypper
   cp /tls/ca.pem /etc/pki/trust/anchors/ardia-rpm-test.pem
   update-ca-certificates >/dev/null 2>&1 || fail "update-ca-certificates"
-  install() { local try; for try in 1 2 3; do zypper -q -n install "$@" && return 0; [ "$try" = 3 ] || sleep 10; done; return 1; }
   install_file() { zypper -q -n install "$@"; }
   install_from_repository() { zypper -n refresh -f ardia || true; zypper -n install ardia; }
   remove() { zypper -q -n remove "$@"; }
   upgrade() { zypper -n refresh -f ardia || true; zypper -n update ardia; }
-  refreshed() {
-    local try
-    for try in 1 2 3 4 5; do
-      [ "$try" != 3 ] || sed -i "s|http://download.opensuse.org/|https://downloadcontent.opensuse.org/|" /etc/zypp/repos.d/*.repo
-      zypper -q -n --gpg-auto-import-keys refresh --force >/dev/null && return 0
-      [ "$try" = 5 ] || sleep 30
-    done
-    return 1
-  }
-  refreshed || fail "zypper could not refresh its repositories in 5 tries"
-  install findutils diffutils desktop-file-utils which apparmor-parser apparmor-abstractions >/dev/null 2>&1
   add_repo_file() { zypper -q -n addrepo "$1"; }
   drop_repo_file() { zypper -q -n removerepo ardia >/dev/null 2>&1 || true; rm -f /etc/zypp/repos.d/ardia.repo.rpmnew /etc/zypp/repos.d/ardia.repo.rpmsave; }
   pruned=(-o -path /etc/zypp)
@@ -43,18 +32,13 @@ else
   family=dnf
   cp /tls/ca.pem /etc/pki/ca-trust/source/anchors/ardia-rpm-test.pem
   update-ca-trust || fail "update-ca-trust"
-  printf '%s\n' "retries=5" "max_parallel_downloads=10" "fastestmirror=True" >> /etc/dnf/dnf.conf
-  install() { dnf install -y -q "$@"; }
-  install_file() { dnf install -y -q "$@"; }
+  install_file() { install_with_dnf install -y -q "$@"; }
   install_from_repository() { dnf -y --refresh --disablerepo='*' --enablerepo=ardia install ardia; }
   remove() { dnf remove -y -q "$@"; }
   upgrade() { dnf -y --refresh --disablerepo='*' --enablerepo=ardia upgrade ardia; }
   if command -v dnf5 >/dev/null; then
-    install findutils diffutils desktop-file-utils which dnf5-plugins >/dev/null 2>&1
     add_repo_file() { dnf -q config-manager addrepo --from-repofile="$1"; }
   else
-    echo "deltarpm=False" >> /etc/dnf/dnf.conf
-    install findutils diffutils desktop-file-utils which dnf-plugins-core >/dev/null 2>&1
     add_repo_file() { dnf -q config-manager --add-repo "$1"; }
   fi
   drop_repo_file() { rm -f /etc/yum.repos.d/ardia.repo /etc/yum.repos.d/ardia.repo.rpmnew /etc/yum.repos.d/ardia.repo.rpmsave; }
@@ -74,41 +58,55 @@ snapshot() {
 scenario good
 cmp -s <(curl -fsS https://ardia.dev/rpm/ardia.asc) /keys/ardia.asc || fail "https://ardia.dev/rpm/ardia.asc is not the test key"
 
-for package in /pkg/new.rpm /pkg/older.rpm; do
+(
+  for package in /pkg/new.rpm /pkg/older.rpm; do
+    rm -rf /tmp/keys /tmp/foreign-keys
+    rpm --dbpath /tmp/keys --initdb && rpm --dbpath /tmp/keys --import /keys/ardia.asc
+    LC_ALL=C rpm --dbpath /tmp/keys -K "$package" >/tmp/checksig.log 2>&1 || { cat /tmp/checksig.log; fail "rpm -K $package with the signing key"; }
+    grep -q 'signatures OK' /tmp/checksig.log || { cat /tmp/checksig.log; fail "$package is not signed"; }
+    rpm --dbpath /tmp/foreign-keys --initdb && rpm --dbpath /tmp/foreign-keys --import /keys/foreign.asc
+    ! LC_ALL=C rpm --dbpath /tmp/foreign-keys -K "$package" >/tmp/checksig.log 2>&1 || { cat /tmp/checksig.log; fail "rpm -K $package passes with another key"; }
+  done
   rm -rf /tmp/keys /tmp/foreign-keys
-  rpm --dbpath /tmp/keys --initdb && rpm --dbpath /tmp/keys --import /keys/ardia.asc
-  LC_ALL=C rpm --dbpath /tmp/keys -K "$package" >/tmp/checksig.log 2>&1 || { cat /tmp/checksig.log; fail "rpm -K $package with the signing key"; }
-  grep -q 'signatures OK' /tmp/checksig.log || { cat /tmp/checksig.log; fail "$package is not signed"; }
-  rpm --dbpath /tmp/foreign-keys --initdb && rpm --dbpath /tmp/foreign-keys --import /keys/foreign.asc
-  ! LC_ALL=C rpm --dbpath /tmp/foreign-keys -K "$package" >/tmp/checksig.log 2>&1 || { cat /tmp/checksig.log; fail "rpm -K $package passes with another key"; }
-done
-rm -rf /tmp/keys /tmp/foreign-keys
-echo "ok   rpm -K: signed with the signing key, and another key doesn't verify it"
+  echo "ok   rpm -K: signed with the signing key, and another key doesn't verify it"
+) &
+signatures_pid=$!
 
+deps_started=$SECONDS
 mapfile -t requires < <(rpm -qp --requires /pkg/new.rpm 2>/dev/null | grep -Ev "^(rpmlib|config)\(" | sort -u)
 mapfile -t recommends < <(rpm -qp --recommends /pkg/new.rpm 2>/dev/null | grep -Ev "^(rpmlib|config)\(" | sort -u)
 if [ "$family" = zypper ]; then
   for i in "${!requires[@]}"; do
-    [[ ${requires[$i]} =~ ^\(([^\ ]+)\ or\  ]] && requires[$i]=${BASH_REMATCH[1]}
+    [[ ${requires[$i]} =~ ^\(([^\ ]+)\ or\  ]] && requires[i]=${BASH_REMATCH[1]}
   done
   for i in "${!recommends[@]}"; do
-    [[ ${recommends[$i]} =~ ^\(([^\ ]+)\ or\  ]] && recommends[$i]=${BASH_REMATCH[1]}
+    [[ ${recommends[$i]} =~ ^\(([^\ ]+)\ or\  ]] && recommends[i]=${BASH_REMATCH[1]}
   done
 fi
-install "${requires[@]}" >/tmp/deps.log 2>&1 || { cat /tmp/deps.log; fail "the dependencies do not resolve on $family"; }
+unresolved() {
+  cat /tmp/deps.log
+  case "$install_failure" in
+    network) fail "$family could not download from the distribution's repositories, so the dependencies were not checked" ;;
+    disk) fail "$family ran out of disk space, so the dependencies were not checked" ;;
+    *) fail "$1" ;;
+  esac
+}
+install "${requires[@]}" >/tmp/deps.log 2>&1 || unresolved "the dependencies do not resolve on $family"
 if [ ${#recommends[@]} -gt 0 ] && ! install "${recommends[@]}" >/tmp/deps.log 2>&1; then
+  case "$family $install_failure" in *' disk'|'dnf network') unresolved ;; esac
   for rec in "${recommends[@]}"; do
     if ! install "$rec" >/tmp/deps.log 2>&1; then
-      if [ "$family" = dnf ] && [ "$(uname -m)" = aarch64 ] && [ "$rec" = "(libvulkan_lvp or mesa-vulkan-drivers)" ]; then
+      if [ "$family" = dnf ] && [ "$(uname -m)" = aarch64 ] && [ "$rec" = "(libvulkan_lvp or mesa-vulkan-drivers)" ] && [ "$install_failure" = dependencies ]; then
         echo "note $rec is unavailable on this aarch64 distro; continuing without optional Vulkan ICD"
         continue
       fi
-      cat /tmp/deps.log
-      fail "the recommended dependency $rec does not resolve on $family"
+      unresolved "the recommended dependency $rec does not resolve on $family"
     fi
   done
 fi
-echo "ok   dependencies resolve ($family)"
+echo "ok   dependencies resolve ($family) in $((SECONDS - deps_started))s"
+
+wait "$signatures_pid"
 
 install_from_added_repository() {
   add_repo_file "$served_repo_file" >/tmp/addrepo.log 2>&1 || { cat /tmp/addrepo.log; fail "adding $served_repo_file to $family"; }
@@ -213,6 +211,7 @@ for entry in /usr/share/applications/ardia*.desktop; do
   desktop-file-validate "$entry" || fail "$entry does not validate"
   grep -q "^Exec=/usr/bin/ardia\( \|$\)" "$entry" || fail "$entry does not run /usr/bin/ardia"
 done
+grep -q "^MimeType=.*application/pdf;" /usr/share/applications/ardia.desktop || fail "the desktop entry does not take PDFs"
 test -f /usr/share/icons/hicolor/256x256/apps/ardia.png || fail "no icon"
 grep -q dev.ardia.linux.reauthenticate /usr/share/polkit-1/actions/dev.ardia.linux.policy || fail "no polkit policy"
 ! grep -q dev.ardia.linux.update /usr/share/polkit-1/actions/dev.ardia.linux.policy || fail "the polkit policy offers the self-update action"

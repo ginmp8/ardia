@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 
-use crate::scale::px;
+use crate::window::place_at::PlaceAt;
 use gpui::{AnyElement, CursorStyle, IntoElement, MouseButton, Styled, div, prelude::*};
 
 use crate::msg::{Emit, Msg};
@@ -14,25 +14,11 @@ pub fn band(over: f32) -> f32 {
     BAND * (1.0 - (-over / BAND_SCALE).exp())
 }
 
-pub fn unband(stretch: f32) -> f32 {
-    -BAND_SCALE * (1.0 - stretch.min(BAND - 0.01) / BAND).ln()
-}
-
 pub fn rubber_band(width: f32, min: f32, max: f32) -> f32 {
     if width > max {
         max + band(width - max)
     } else if width < min {
         min - band(min - width)
-    } else {
-        width
-    }
-}
-
-pub fn unstretch(width: f32, min: f32, max: f32) -> f32 {
-    if width > max {
-        max + unband(width - max)
-    } else if width < min {
-        min - unband(min - width)
     } else {
         width
     }
@@ -83,11 +69,7 @@ pub fn resize_handle(emit: &Emit, spec: HandleSpec) -> AnyElement {
     div()
         .id("sidebar-resize")
         .debug_selector(|| "sidebar-resize".into())
-        .absolute()
-        .left(px(rect.x))
-        .top(px(rect.y))
-        .w(px(rect.w))
-        .h(px(rect.h))
+        .place_at(rect)
         .cursor(CursorStyle::ResizeLeftRight)
         .on_mouse_down(MouseButton::Left, move |event, window, cx| {
             if crate::click_chain::down("sidebar-resize", event, window) >= 2 {
@@ -146,11 +128,5 @@ mod tests {
         assert!(past > 400.0 && past < 400.0 + BAND);
         let under = rubber_band(100.0, 160.0, 400.0);
         assert!(under < 160.0 && under > 160.0 - BAND);
-    }
-
-    #[test]
-    fn unstretch_undoes_the_band() {
-        let stretched = rubber_band(450.0, 160.0, 400.0);
-        assert!((unstretch(stretched, 160.0, 400.0) - 450.0).abs() < 0.01);
     }
 }

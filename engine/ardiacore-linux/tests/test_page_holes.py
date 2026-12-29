@@ -3,10 +3,7 @@ from pathlib import Path
 import subprocess
 import tempfile
 import unittest
-
-ROOT = Path(__file__).resolve().parents[1]
-SOURCE = ROOT / 'src'
-LINUX = SOURCE / 'ardia/linux'
+from support import ROOT, SOURCE, LINUX
 
 
 class PageHolesTests(unittest.TestCase):
@@ -90,7 +87,9 @@ class PageHolesTests(unittest.TestCase):
         build = (LINUX / 'BUILD.gn').read_text()
         linux = build[build.index('source_set("linux") {'):]
         self.assertIn('"ac_linux_page_holes.h"', linux)
-        self.assertIn('"ac_linux_page_shortcuts.h"', linux)
+        self.assertIn('":page_messages"', linux)
+        messages = build[build.index('source_set("page_messages") {'):build.index('source_set("linux") {')]
+        self.assertIn('"ac_linux_page_shortcuts.h"', messages)
 
 
 if __name__ == '__main__':

@@ -102,14 +102,14 @@ Measured materials (our own non-activating panels over solid backdrops; sRGB; ac
   active Space whose screen holds the pointer (or has a camera housing), or sees the window span its screen and stop below the menu bar (never hide;
   the camera housing's safe area doesn't count), again on HIToolbox's menu bar shown and hidden events and on Space changes (`full_screen_menu_bar.rs`).
   Otherwise the slider still applies. The inset applies at the window's edges, below the top strip's
-  sides, in Little Ardia below its bar, and to the floating sidebar (the peek), which sits `max(1, frame)` from the window's left, top and bottom, so it lines up with the card at every frame and keeps 1 pt off the edges at 0 (#3381);
+  sides, in Little Ardia below its bar, and to the floating sidebar (the peek), which sits `frame` from the window's left, top and bottom, so it lines up with the card at every frame and is flush with the window at 0 (#13011);
   split panes and the extension side panel sit `max(frame, 2)` apart, so two panes still read as two edge to edge.
   Docked beside the sidebar the card starts at the sidebar's edge for any frame up to 9 (the sidebar's rows keep their
   9 pt), and `frame - 9` past it above that. The page's corner is concentric with the window's (#7055): `max(0, R - frame)`, where R is the corner the window is
   drawn with, read per window from AppKit's public `effectiveCornerRadii` (16 pt on macOS 27; 16 where it can't be
   read, before macOS 27 and on Linux and Windows), each window keeping its last windowed corner for full screen. The
   frame-0 split focus ring follows the window's current shape instead, so it goes square in native full screen. 0 edge to edge, where the window's own corner rounds the square page; 15 / 12 / 7 / 4 pt at 1 / 4 / 9
-  / 12 on a 16 pt window. The peek's is `R - its side`, so its corners nest in the window's too. Native page masks,
+  / 12 on a 16 pt window. The floating sidebar uses the page's radius, so it is square at 0. `roundedCorners` (off by default, synced, shown under Frame around the page only while the frame is 0) rounds it by R instead: the panel stays flush, its surface runs R past the window's edge so only the free side curves and no page shows at the window's corners, and a Peek page's top corners take its bottom corners' radius (`PageFrame::rounding_frameless_cards`). Beside the docked sidebar, the page's two corners on that side take R too, growing with the card as it leaves the window's edge and closing up as a plugin's dock panel opens between them; in Split View only the pane against the sidebar rounds, and its corner on the seam stays square (`ChromeLayout::card_corners`). The floating top strip keeps the concentric radius. Native page masks,
   split panes and their focus ring, Little Ardia's bottom corners (its top corners keep at least 6 pt under the bar)
   and onboarding's mock window use the same formula (`PageFrame::concentric` in `crates/ardia-theme/src/layout.rs`). The traffic lights stay 21 pt below the
   card's top (y = frame + 21; the compact toolbar lifts them as before). The sidebar's header and its first row rise by
@@ -125,6 +125,7 @@ Measured materials (our own non-activating panels over solid backdrops; sRGB; ac
 
 ## Toolbar (inside the card)
 
+- **Ardia departs here on purpose (2026-12-16, owner's call).** The measurements below are Dia's and stay as reference. Ardia draws every top-bar button (sidebar, back, forward, reload, sidebar header tools, Downloads, extensions) from one token, `icon_button::TOOLBAR`: a 30 pt box, radius 8, 15 pt glyph and a 4 pt gap, so icon centres sit 34 apart (21, 55, 89, 123) and reload is one gap from the field. Dia's uneven 34–37 pt gaps can't come from one token.
 - Height 41. Icon centers from the card's left edge: 21, 56, 92, 127 (sidebar.left, chevron.left,
   chevron.right, arrow.clockwise). Glyphs are about 15pt, regular weight.
 - Button hover: a ~30pt rounded square (radius 7) at white 10%.
@@ -326,14 +327,17 @@ screen capture (frames 8–33 ms apart, most 17), so timings are ±1 frame. Edge
 - Ours with the page frame at 0 (the peek flush with the window's left, top and bottom): the fill runs 16 pt on past the
   window's edge, clipped by it, so the panel stays joined to the window's edge. Fill and contents are one layer, so they
   can't land a frame apart.
-- Docking from the peek (its sidebar button): instant. The panel becomes the docked sidebar and the page is laid out
-  narrower in one frame (a 2 pt settle over three frames after).
-- Hiding the docked sidebar (its button): the sidebar and the card's left edge slide out together, the page laid out at
-  every step, much quicker than Dia: ease-out cubic, 100 ms (two hides, rms 1.3 %; Dia's spring misses it by 10 %).
-- Showing from hidden without the peek (⌘S) isn't in the recording: ours mirrors the hide, ease-out cubic over 100 ms
-  (#3586, 2026-12-09: it was the toolbar layout's 200 ms ease-in-out, so the same key took twice as long one way).
-- Ours (`ardia_theme::motion`: `PEEK_IN_MS`, `ARC_DOCK_MS`; the legacy `dockMotion.test.mjs` holds
-  the traced points), behind `sidebarSlide`.
+- Docking from the peek (its sidebar button or ⌘S): the floating panel settles into the dock in place on the dock
+  spring (#10664): its inset, corner radius, shadow and rim ease out while the card slides open beside it, and a
+  second press mid-way floats it back out to the edge. No frame snaps or drops the panel.
+- Hiding and showing the docked sidebar (its button, ⌘S): the sidebar holds still and the card slides over it, clipping
+  it at the card's edge, on one critically damped spring for both directions and both layouts
+  (`Spring::SIDEBAR_DOCK`, response 0.215 s, no overshoot; #10664 traced a 120 Hz reference to ~43 % at 50 ms, ~79 % at
+  100 ms, ~98 % at 200 ms). A press mid-slide turns it back from where it is at the speed it had. The page follows the
+  card's edge and resizes with it on each frame. Split panes always resize together. A single page can skip
+  intermediate layouts at its undocked width if its last resize took longer than the slide.
+- Ours (`ardia_theme::motion`: `PEEK_IN_MS`, `Spring::SIDEBAR_DOCK`; `crates/ardia-ui/src/window/dock_motion.rs`),
+  behind `sidebarSlide`.
 
 #### Arc note: Clear above the unpinned tabs (Arc's bundle and a user's screenshot, 2026-10-16)
 
@@ -479,6 +483,10 @@ recording: of three unpinned tabs, the two unselected close and the selected one
 
 ### Command bar panel (`AssistantPanelRootView`, recovered from the binary)
 
+- Suggestions come from Chromium's `AutocompleteController` behind Dia's own Swift UI (`ArcAutocompleteMatch`,
+  `SwitchToTabProvider`, `DeleteSuggestionView` in the binary). In the owner's 2026-10-08 recording, `gi` shows
+  `github.com` with `thub.com` selected and the search row second; ⌫ removes the completion and puts the search row
+  first, further ⌫ keep it off, and typing again completes.
 - With the area light on: an `NSVisualEffectView` (`.hudWindow`, `.withinWindow`) under the
   `TransparentBackground` fill, which is dark (24,24,24) at 0.8 and light (255,255,255) at 0.85.
   The area light shows through. A new tab's bar starts at a neutral (24,22,23) and settles at

@@ -14,18 +14,20 @@ use crate::icon_picker::tokens;
 use crate::icon_picker::{IconPickerEvent, IconPickerView, PickerSetup, Room, near_anchor};
 use crate::msg::Msg;
 use crate::primitives::a11y::{Accessible, Role};
-use crate::primitives::controls::{ButtonKind, PushButton, field_box};
-use crate::primitives::sheets::{Dialog, dialog_actions, dialog_title};
+use crate::primitives::controls::{ButtonKind, IconButton, PushButton, profile_swatch, text_field};
+use crate::primitives::icons::Icon;
+use crate::primitives::sheets::{Dialog, dialog_actions, dialog_title, sheet_label, sheet_message};
 use crate::primitives::text_input::{InputEvent, TextInput};
-use crate::primitives::tokens::{SheetSize, type_size};
+use crate::primitives::theme_bridge::hsla;
+use crate::primitives::tokens::space;
+use crate::primitives::tokens::{SheetSize, swatch, type_size};
 use crate::profiles::PROFILE_SYMBOLS;
-use crate::profiles::create::swatch;
 use crate::profiles::layer::{ProfilePlace, picker_actions};
 use crate::scale::px;
 use crate::settings::SettingsWindowView;
-use crate::settings::panes::{self, ROW_MIN_HEIGHT, ROW_PAD_X, ROW_PAD_Y};
+use crate::settings::panes::{self, ROW_PAD_X, ROW_PAD_Y};
 use crate::settings::rows::Row;
-use crate::settings::theme_section::preset_label;
+use crate::settings::subpages;
 
 const CLOSE: &str = "settings:sheetClose";
 const ADD: &str = "settings:containerAdd";
@@ -43,6 +45,7 @@ pub struct ContainerSheet {
     pub(crate) container: Option<ardia_state::ContainerId>,
     pub(crate) color: ColorChoice,
     pub(crate) icon: Option<String>,
+    pub(crate) unnamed: bool,
     pub(crate) picker: Option<IconPicker>,
 }
 
@@ -59,108 +62,118 @@ pub fn section(view: &SettingsWindowView, row: &'static Row) -> AnyElement {
     let Some(found) = view.state.profile(profile.as_str()) else {
         return div().into_any_element();
     };
-    let supported = crate::popovers::tab_menu_extras::TAB_CONTAINERS;
     let mut rows: Vec<AnyElement> = found
         .containers
         .iter()
-        .map(|container| container_row(view, container, supported))
+        .map(|container| container_row(view, container))
         .collect();
-    if !supported {
-        rows.push(
-            div()
-                .px(px(ROW_PAD_X))
-                .py(px(ROW_PAD_Y))
-                .text_size(px(type_size::caption()))
-                .text_color(p.text_secondary)
-                .child("Tab containers aren\u{2019}t available on this system yet.")
-                .into_any_element(),
-        );
-    } else if rows.is_empty() {
-        rows.push(
-            div()
-                .px(px(ROW_PAD_X))
-                .py(px(ROW_PAD_Y))
-                .text_size(px(type_size::caption()))
-                .text_color(p.text_secondary)
-                .child("No containers yet. Add one to keep its site data apart.")
-                .into_any_element(),
-        );
+    rows.push(add_row(view, rows.is_empty()));
+    panes::revealed_block(
+        view,
+        row,
+        div().child(crate::primitives::list::group(&p, rows)),
+    )
+}
+
+fn add_row(view: &SettingsWindowView, empty: bool) -> AnyElement {
+    let p = view.look.p;
+    let add = PushButton::new("container-add", "Add Container…", &p)
+        .on_click(view.emit.click(Msg::Command(SharedString::new_static(ADD))));
+    if empty {
+        return subpages::row("container-none", &p)
+            .title("No containers yet")
+            .description("Add one to keep its site data apart.")
+            .child(add)
+            .into_any_element();
     }
-    rows.extend(supported.then(|| {
-        div()
-            .flex()
-            .justify_end()
-            .px(px(ROW_PAD_X))
-            .py(px(ROW_PAD_Y))
-            .child(
-                PushButton::new("container-add", "Add Container…", &p)
-                    .on_click(view.emit.click(Msg::Command(SharedString::new_static(ADD)))),
-            )
-            .into_any_element()
-    }));
     div()
-        .id(SharedString::from(format!("setting:{}", row.id)))
-        .debug_selector(move || format!("setting:{}", row.id))
-        .child(crate::primitives::list::group(&p, rows).into_any_element())
+        .flex()
+        .justify_end()
+        .px(px(ROW_PAD_X))
+        .py(px(ROW_PAD_Y))
+        .child(add)
         .into_any_element()
 }
 
-fn row_button(key: String, button: PushButton) -> AnyElement {
+fn row_button(key: String, button: impl IntoElement) -> AnyElement {
     div()
         .debug_selector(move || key)
         .child(button)
         .into_any_element()
 }
 
-fn container_row(view: &SettingsWindowView, container: &Container, supported: bool) -> AnyElement {
+fn container_row(view: &SettingsWindowView, container: &Container) -> AnyElement {
     let p = view.look.p;
     let id = container.id.as_str().to_owned();
     let row_id = format!("container:{id}");
     let debug = row_id.clone();
     let remove = Msg::Command(SharedString::from(format!("{REMOVE}{id}")));
-    div()
-        .id(SharedString::from(row_id))
-        .debug_selector(move || debug)
-        .min_h(px(ROW_MIN_HEIGHT))
-        .px(px(ROW_PAD_X))
-        .py(px(ROW_PAD_Y))
-        .flex()
-        .items_center()
-        .gap(px(10.))
-        .child(swatch(container.color.preset(), false))
-        .child(icon_glyph(view, container.icon.as_deref()))
-        .child(
+    let row = crate::primitives::list::Row::new(SharedString::from(row_id), &p)
+        .icon(
             div()
-                .flex_1()
-                .min_w_0()
+                .flex()
+                .items_center()
+                .gap(px(space::ML))
+                .child(
+                    div()
+                        .size(px(swatch::SIZE))
+                        .p(px(swatch::INSET + swatch::RING))
+                        .child(
+                            div()
+                                .size_full()
+                                .rounded_full()
+                                .bg(hsla(container.color.preset().spec().swatch)),
+                        ),
+                )
+                .child(icon_glyph(view, container.icon.as_deref())),
+        )
+        .title_element(
+            div()
+                .truncate()
                 .text_size(px(type_size::body()))
                 .text_color(p.text)
                 .child(SharedString::from(container.name.clone())),
         )
-        .children(supported.then(|| {
-            row_button(
-                format!("container-clear:{id}"),
-                PushButton::new(format!("container-clear:{id}"), "Clear Data\u{2026}", &p)
-                    .on_click(
-                        view.emit
-                            .click(Msg::Command(SharedString::from(format!("{CLEAR}{id}")))),
-                    ),
+        .child(row_button(
+            format!("container-clear:{id}"),
+            PushButton::new(format!("container-clear:{id}"), "Clear Data\u{2026}", &p).on_click(
+                view.emit
+                    .click(Msg::Command(SharedString::from(format!("{CLEAR}{id}")))),
+            ),
+        ))
+        .child(row_button(
+            format!("container-edit:{id}"),
+            IconButton::new(
+                SharedString::from(format!("container-edit:{id}")),
+                Icon::Pencil,
+                &p,
             )
-        }))
-        .children(supported.then(|| {
-            row_button(
-                format!("container-edit:{id}"),
-                PushButton::new(format!("container-edit:{id}"), "Edit", &p).on_click(
-                    view.emit
-                        .click(Msg::Command(SharedString::from(format!("{EDIT}{id}")))),
-                ),
-            )
-        }))
+            .size(ardia_theme::tokens::icon_button::M)
+            .tooltip("Edit", &p)
+            .label(crate::i18n::tf("Edit {name}", &[("name", &container.name)]))
+            .on_click(
+                view.emit
+                    .click(Msg::Command(SharedString::from(format!("{EDIT}{id}")))),
+            ),
+        ))
         .child(row_button(
             format!("container-remove:{id}"),
-            PushButton::new(format!("container-remove:{id}"), "Remove", &p)
-                .on_click(view.emit.click(remove)),
-        ))
+            IconButton::new(
+                SharedString::from(format!("container-remove:{id}")),
+                Icon::Trash,
+                &p,
+            )
+            .size(ardia_theme::tokens::icon_button::M)
+            .tooltip("Remove", &p)
+            .label(crate::i18n::tf(
+                "Remove {name}",
+                &[("name", &container.name)],
+            ))
+            .on_click(view.emit.click(remove)),
+        ));
+    div()
+        .debug_selector(move || debug)
+        .child(row)
         .into_any_element()
 }
 
@@ -188,26 +201,21 @@ pub fn sheet(view: &SettingsWindowView) -> Vec<AnyElement> {
         return Vec::new();
     };
     let p = view.look.p;
-    let title = if sheet.container.is_some() {
-        "Edit Container"
+    let (title, save) = if sheet.container.is_some() {
+        ("Edit Container", "Save")
     } else {
-        "New Container"
+        ("New Container", "Add")
     };
     let colors = ProfileColor::ALL.into_iter().map(|color| {
         let selected = sheet.color == ColorChoice::Preset(color);
         let key = color.key().to_owned();
         let debug = format!("container-color:{key}");
-        div()
-            .id(SharedString::from(debug.clone()))
-            .a11y(Role::RadioButton, preset_label(color, false))
-            .a11y_toggled(selected)
+        profile_swatch(debug.clone(), color, selected)
             .debug_selector(move || debug)
-            .cursor_pointer()
             .on_click(
                 view.emit
                     .click(Msg::Command(SharedString::from(format!("{COLOR}{key}")))),
             )
-            .child(swatch(color, selected))
     });
     let dialog = Dialog::sheet("container-sheet", SheetSize::M, &p)
         .on_dismiss(
@@ -215,49 +223,40 @@ pub fn sheet(view: &SettingsWindowView) -> Vec<AnyElement> {
                 .dismiss(Msg::Command(SharedString::new_static(CLOSE))),
         )
         .child(dialog_title(title, None, None, &p))
+        .child(sheet_label(&p).child(crate::i18n::t("Name")))
         .child(
-            div()
-                .mt(px(12.))
-                .text_size(px(type_size::caption()))
-                .text_color(p.text_secondary)
-                .child("Name"),
+            text_field(&view.container_name, &p, sheet.unnamed)
+                .debug_selector(|| "container-name-field".into()),
         )
-        .child(
-            field_box(&p)
-                .debug_selector(|| "container-name-field".into())
-                .mt(px(4.))
-                .h(px(22.))
-                .child(div().flex_1().min_w_0().child(view.container_name.clone())),
-        )
-        .child(
-            div()
-                .mt(px(12.))
-                .text_size(px(type_size::caption()))
-                .text_color(p.text_secondary)
-                .child("Colour"),
-        )
+        .when(sheet.unnamed, |this| {
+            this.child(sheet_message(
+                p.destructive,
+                "container-error",
+                crate::i18n::t("Enter a name."),
+            ))
+        })
+        .child(sheet_label(&p).child(crate::i18n::t("Color")))
         .child(
             div()
                 .id("container-colors")
-                .a11y(Role::RadioGroup, "Container colour")
-                .mt(px(4.))
+                .a11y(Role::RadioGroup, "Container color")
                 .flex()
                 .flex_wrap()
-                .gap(px(4.))
+                .gap(px(space::XS))
                 .children(colors),
         )
         .child(
             div()
-                .mt(px(12.))
+                .mt(px(space::L))
                 .flex()
                 .items_center()
-                .gap(px(8.))
+                .gap(px(space::M))
                 .child(
                     div()
                         .flex_1()
                         .text_size(px(type_size::body()))
                         .text_color(p.text)
-                        .child("Icon"),
+                        .child(crate::i18n::t("Icon")),
                 )
                 .child(icon_glyph(view, sheet.icon.as_deref()))
                 .child(
@@ -286,7 +285,7 @@ pub fn sheet(view: &SettingsWindowView) -> Vec<AnyElement> {
                             .click(Msg::Command(SharedString::new_static(CLOSE))),
                     )
                     .into_any_element(),
-                PushButton::new("container-save", "Save", &p)
+                PushButton::new("container-save", save, &p)
                     .kind(ButtonKind::Primary)
                     .on_click(
                         view.emit
@@ -454,6 +453,7 @@ impl SettingsWindowView {
             container: container_id,
             color,
             icon,
+            unnamed: false,
             picker: None,
         });
         cx.defer_in(window, |view, window, cx| {
@@ -536,13 +536,24 @@ impl SettingsWindowView {
         match event {
             InputEvent::Submit(_) => self.save_container_sheet(window, cx),
             InputEvent::Cancel => self.dismiss_top(window, cx),
+            InputEvent::Changed { .. } => {
+                if let Some(sheet) = self.container_sheet.as_mut() {
+                    sheet.unnamed = false;
+                    cx.notify();
+                }
+            }
             _ => {}
         }
     }
 
     fn save_container_sheet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let name = self.container_name.read(cx).text().trim().to_owned();
-        if name.is_empty() || self.container_sheet.is_none() {
+        if name.is_empty() {
+            if let Some(sheet) = self.container_sheet.as_mut() {
+                sheet.unnamed = true;
+                crate::primitives::text_input::focus_input(&self.container_name, window, cx);
+                cx.notify();
+            }
             return;
         }
         let Some(sheet) = self.container_sheet.take() else {

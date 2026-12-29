@@ -6,7 +6,6 @@ use ardia_state::history::{History, HistoryEntry};
 use ardia_state::ids::{GroupId, IdGen, ProfileId, TabId, WindowId};
 use ardia_state::model::{Orientation, TabPin};
 use ardia_state::persistence::{DataDir, documents};
-use ardia_state::settings::SettingsPatch;
 use indexmap::IndexMap;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -194,14 +193,12 @@ fn scale_benchmarks_groups_placement_cycle_pin_unload_and_bookmarks() {
         visits: 1,
         last_visit: T0 + i as i64,
         visit_times: Vec::new(),
+        earlier_visit: None,
     }));
     let mut pin_world = World::new();
     let pin_win = pin_world.open();
     let pin_tab = pin_world.open_tab(&pin_win, "https://hist99999.example/page/#/inbox");
-    pin_world.act(Action::SetPin {
-        tab: pin_tab.clone(),
-        pin: Some(TabPin::Row),
-    });
+    pin_world.set_pin(&pin_tab, Some(TabPin::Row));
     let history_key = pin_world
         .state
         .engine_profile(&ProfileId::default_profile());
@@ -228,10 +225,7 @@ fn scale_benchmarks_groups_placement_cycle_pin_unload_and_bookmarks() {
     let mut close_samples = Vec::new();
     for _ in 0..7 {
         let mut sw = World::new();
-        sw.act(Action::UpdateSettings {
-            patch: SettingsPatch::new().set("shareTabsAcrossWindows", true),
-            from_sync: false,
-        });
+        sw.set_setting("shareTabsAcrossWindows", true);
         let w1 = sw.open();
         let w2 = sw.open();
         for i in 0..400 {
@@ -438,6 +432,7 @@ fn pin_unload_matches_normalized_history_variants() {
             visits: 1,
             last_visit: T0,
             visit_times: Vec::new(),
+            earlier_visit: None,
         },
         HistoryEntry {
             url: "https://routed.example/#/home".into(),
@@ -446,6 +441,7 @@ fn pin_unload_matches_normalized_history_variants() {
             visits: 1,
             last_visit: T0,
             visit_times: Vec::new(),
+            earlier_visit: None,
         },
         HistoryEntry {
             url: "chrome://settings".into(),
@@ -454,6 +450,7 @@ fn pin_unload_matches_normalized_history_variants() {
             visits: 1,
             last_visit: T0,
             visit_times: Vec::new(),
+            earlier_visit: None,
         },
     ]);
     let cases = [
@@ -468,10 +465,7 @@ fn pin_unload_matches_normalized_history_variants() {
         let key = w.state.engine_profile(&ProfileId::default_profile());
         Arc::make_mut(&mut w.state.history).insert(key, Arc::new(history.clone()));
         let tab = w.open_tab(&win, pinned_url);
-        w.act(Action::SetPin {
-            tab: tab.clone(),
-            pin: Some(TabPin::Row),
-        });
+        w.set_pin(&tab, Some(TabPin::Row));
         w.act(Action::UpdatePage {
             tab: tab.clone(),
             update: PageUpdate {
@@ -494,10 +488,7 @@ fn pin_unload_matches_normalized_history_variants() {
 #[test]
 fn closed_window_entry_excludes_shared_tabs_and_preserves_group_and_split_indexes() {
     let mut w = World::new();
-    w.act(Action::UpdateSettings {
-        patch: SettingsPatch::new().set("shareTabsAcrossWindows", true),
-        from_sync: false,
-    });
+    w.set_setting("shareTabsAcrossWindows", true);
     let w1 = w.open();
     let w2 = w.open();
     let shared_1 = w.open_tab(&w1, "https://shared.example/1");
@@ -626,10 +617,7 @@ fn cycling_and_numbering_across_many_splits_deduplicates_split_rows() {
 
     let tile = w.open_tab(&win, "https://tile.example/");
     let tile_partner = w.open_tab(&win, "https://tile-partner.example/");
-    w.act(Action::SetPin {
-        tab: tile.clone(),
-        pin: Some(TabPin::TILE),
-    });
+    w.set_pin(&tile, Some(TabPin::TILE));
     w.act(Action::SplitTabs {
         tabs: vec![tile.clone(), tile_partner.clone()],
         orientation: Orientation::Horizontal,
@@ -637,14 +625,8 @@ fn cycling_and_numbering_across_many_splits_deduplicates_split_rows() {
 
     let pinned_left = w.open_tab(&win, "https://pinned-split-left.example/");
     let pinned_right = w.open_tab(&win, "https://pinned-split-right.example/");
-    w.act(Action::SetPin {
-        tab: pinned_left.clone(),
-        pin: Some(TabPin::Row),
-    });
-    w.act(Action::SetPin {
-        tab: pinned_right.clone(),
-        pin: Some(TabPin::Row),
-    });
+    w.set_pin(&pinned_left, Some(TabPin::Row));
+    w.set_pin(&pinned_right, Some(TabPin::Row));
     w.act(Action::SplitTabs {
         tabs: vec![pinned_left.clone(), pinned_right],
         orientation: Orientation::Horizontal,
@@ -742,6 +724,7 @@ fn batch_pin_unload_and_park_match_about_aliases_and_hash_routes() {
             visits: 1,
             last_visit: T0 + i as i64,
             visit_times: Vec::new(),
+            earlier_visit: None,
         })
         .collect();
     entries.extend([
@@ -752,6 +735,7 @@ fn batch_pin_unload_and_park_match_about_aliases_and_hash_routes() {
             visits: 2,
             last_visit: T0 + 20_000,
             visit_times: Vec::new(),
+            earlier_visit: None,
         },
         HistoryEntry {
             url: "https://spa.example/mail/#/inbox".into(),
@@ -760,6 +744,7 @@ fn batch_pin_unload_and_park_match_about_aliases_and_hash_routes() {
             visits: 3,
             last_visit: T0 + 20_001,
             visit_times: Vec::new(),
+            earlier_visit: None,
         },
         HistoryEntry {
             url: "https://bang.example/app#!/home".into(),
@@ -768,6 +753,7 @@ fn batch_pin_unload_and_park_match_about_aliases_and_hash_routes() {
             visits: 1,
             last_visit: T0 + 20_002,
             visit_times: Vec::new(),
+            earlier_visit: None,
         },
         HistoryEntry {
             url: "chrome://history/#/recent".into(),
@@ -776,6 +762,7 @@ fn batch_pin_unload_and_park_match_about_aliases_and_hash_routes() {
             visits: 1,
             last_visit: T0 + 20_003,
             visit_times: Vec::new(),
+            earlier_visit: None,
         },
     ]);
     let engine_profile = w.state.engine_profile(&profile);
@@ -794,10 +781,7 @@ fn batch_pin_unload_and_park_match_about_aliases_and_hash_routes() {
     let mut pinned = Vec::new();
     for (home, _) in cases {
         let tab = w.open_tab(&win, home);
-        w.act(Action::SetPin {
-            tab: tab.clone(),
-            pin: Some(TabPin::Row),
-        });
+        w.set_pin(&tab, Some(TabPin::Row));
         w.act(Action::UpdatePage {
             tab: tab.clone(),
             update: PageUpdate {
@@ -896,10 +880,7 @@ fn unpin_and_adopt_parked_pins_preserve_section_order() {
         pinned: true,
     });
     let row_pin = w.open_tab(&win, "https://row-pin.example/");
-    w.act(Action::SetPin {
-        tab: row_pin.clone(),
-        pin: Some(TabPin::Row),
-    });
+    w.set_pin(&row_pin, Some(TabPin::Row));
 
     w.act(Action::PinTabs {
         tabs: vec![row_pin.clone()],

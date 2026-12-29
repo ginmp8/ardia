@@ -6,13 +6,14 @@ import SwiftUI
 struct ReadingListView: View {
   static let loadLimit = 500
 
+  let query: String
+
   @Environment(AppModel.self) private var app
   @Environment(LibraryStore.self) private var store
   @State private var load: ReadingListLoad = .loading
   @State private var loadAttempt = 0
   @State private var failedEdit: ReadingListEdit?
   @State private var filter: ReadingListFilter = .unread
-  @State private var query = ""
 
   var body: some View {
     VStack(spacing: 0) {
@@ -26,16 +27,17 @@ struct ReadingListView: View {
         .frame(maxHeight: .infinity)
     }
     .background(Color(.systemGroupedBackground))
-    .searchable(text: $query, placement: .navigationBarDrawer(displayMode: .always), prompt: "Search Reading List")
     .task(id: loadAttempt) {
       let result = await ReadingListLoad.fetch(from: store.source, limit: Self.loadLimit)
       guard !Task.isCancelled else { return }
       load = result
     }
-    .alert(Text(failedEdit?.failureTitle ?? ""), isPresented: failureShown, presenting: failedEdit) { _ in
-      Button("OK", role: .cancel) {}
-    } message: { _ in
-      Text("Your Reading List was reloaded to show what’s saved.")
+    .asks {
+      $0.alert(Text(failedEdit?.failureTitle ?? ""), isPresented: failureShown, presenting: failedEdit) { _ in
+        Button("OK", role: .cancel) {}
+      } message: { _ in
+        Text("Your Reading List was reloaded to show what’s saved.")
+      }
     }
   }
 
@@ -151,7 +153,7 @@ struct ReadingListRow: View {
         }
       }
     }
-    .tint(.primary)
+    .buttonStyle(.ardiaRow)
     .accessibilityElement(children: .ignore)
     .accessibilityLabel(Text("\(entry.displayTitle), \(entry.host), \(entry.isRead ? String(localized: "Read") : String(localized: "Unread"))"))
     .accessibilityAddTraits(.isButton)

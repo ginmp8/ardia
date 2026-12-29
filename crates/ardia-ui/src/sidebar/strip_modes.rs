@@ -4,28 +4,22 @@ use std::time::Duration;
 
 use ardia_state::settings::TabStripMode;
 use ardia_state::{BrowserState, ProfileId, TabId, WindowId};
-use gpui::{
-    AnyElement, FontWeight, IntoElement, ParentElement, ScrollHandle, Styled, div, point,
-    prelude::*,
-};
+use gpui::{AnyElement, IntoElement, ParentElement, ScrollHandle, Styled, div, prelude::*};
 
 use crate::msg::Msg;
-use crate::primitives::a11y::Accessible;
-use crate::primitives::controls::{IconButton, tooltip};
+use crate::primitives::controls::{IconButton, TabControl, tooltip};
 use crate::primitives::icons::Icon;
 use crate::primitives::theme_bridge::hsla;
 use crate::scale::px;
-use crate::sidebar::row_look::concentric;
 use crate::sidebar::strip_layout::*;
 use crate::window::chrome::{Chrome, tab_title};
 
 pub const EVEN_CHIP_MAX: f32 = 200.0;
 pub const EVEN_CHIP_MIN: f32 = 120.0;
 pub const STRIP_COUNT_BOX: f32 = 36.0;
-pub const EDGE_PLAYING_BOX: f32 = 22.0;
+pub const EDGE_PLAYING_BOX: f32 = ardia_theme::tokens::icon_button::S.box_size;
 pub const COUNT_HEIGHT: f32 = 22.0;
-pub const COUNT_PAD: f32 = 4.0;
-pub const SNAP_QUIET: Duration = Duration::from_millis(260);
+pub const SNAP_QUIET: Duration = ardia_theme::motion::STRIP_SNAP_QUIET;
 pub const STRIP_LIST_COMMAND: &str = "ardia.stripListFromCount";
 
 pub const EVEN_LIMITS: WidthLimits = WidthLimits {
@@ -542,8 +536,9 @@ pub fn user_scrolled(
     };
     let key = window.clone();
     let scroll = scroll.clone();
+    let due = crate::sidebar::motion_clock::now() + SNAP_QUIET;
     w.spawn(cx, async move |cx| {
-        cx.background_executor().timer(SNAP_QUIET).await;
+        crate::sidebar::motion_clock::sleep_until(cx.background_executor().clone(), due).await;
         let _ = cx.update(|window, cx| {
             let dragging = cx.has_active_drag();
             let target = with(&key, |s| {
@@ -557,7 +552,9 @@ pub fn user_scrolled(
             });
             if let Some(x) = target {
                 with(&key, |s| s.snapping = true);
-                scroll.set_offset(point(px(-x), px(0.)));
+                let now = crate::sidebar::motion_clock::now();
+                let still = crate::sidebar::motion_clock::still();
+                crate::sidebar::strip_motion::glide_scroll(&key, &scroll, x, now, still);
                 window.refresh();
                 with(&key, |s| s.snapping = false);
             }
@@ -594,51 +591,43 @@ pub fn count_label(hidden: usize) -> String {
     }
 }
 
+fn count_words(hidden: usize) -> Option<String> {
+    let tabs = crate::popovers::menu_items::plural(hidden, "tab");
+    (hidden > 0).then(|| format!("{tabs} out of view"))
+}
+
 pub fn strip_count(c: &Chrome, left: usize, right: usize) -> AnyElement {
     let p = *c.p;
     let hidden = left + right;
+    let Some(label) = count_words(hidden) else {
+        return div()
+            .flex_none()
+            .ml(px(GAP))
+            .w(px(STRIP_COUNT_BOX))
+            .into_any_element();
+    };
     let hint = crate::keybindings::hint(c.state, "searchTabs");
     let tip = crate::content::find_bar::with_shortcut(
         &format!("{}. Show every tab", count_tip(left, right)),
         hint,
     );
     let emit = c.emit.clone();
-    let radius = concentric(tab_radius(), (ITEM_HEIGHT - COUNT_HEIGHT) / 2.0);
-    div()
-        .id("strip-tab-count")
-        .a11y_button(format!("{hidden} tabs out of view"))
+    let radius = strip_control_radius(COUNT_HEIGHT);
+    TabControl::action("strip-tab-count", label, ITEM_HEIGHT, 0.)
         .debug_selector(|| "strip-tab-count".into())
         .flex_none()
         .ml(px(GAP))
         .w(px(STRIP_COUNT_BOX))
-        .h(px(ITEM_HEIGHT))
-        .flex()
-        .items_center()
         .justify_center()
-        .opacity(if hidden > 0 { 1.0 } else { 0.0 })
         .group("strip-tab-count")
-        .when(hidden > 0, |this| {
-            this.tooltip(tooltip(tip, c.p)).on_click(move |_, w, cx| {
-                cx.stop_propagation();
-                emit.send(Msg::command(STRIP_LIST_COMMAND), w, cx);
-            })
+        .tooltip(tooltip(tip, c.p))
+        .on_click(move |_, w, cx| {
+            cx.stop_propagation();
+            emit.send(Msg::command(STRIP_LIST_COMMAND), w, cx);
         })
         .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .child(
-            div()
-                .min_w(px(COUNT_HEIGHT))
-                .h(px(COUNT_HEIGHT))
-                .px(px(COUNT_PAD))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(radius))
-                .bg(p.tab_hover)
-                .group_hover("strip-tab-count", move |s| s.bg(p.tab_pressed))
-                .text_size(px(crate::primitives::tokens::type_size::small()))
-                .font_weight(FontWeight::SEMIBOLD)
-                .text_color(p.text_secondary)
-                .group_hover("strip-tab-count", move |s| s.text_color(p.text))
+            TabControl::chip("strip-tab-count", COUNT_HEIGHT, radius, &p)
                 .child(count_label(hidden)),
         )
         .into_any_element()
@@ -658,7 +647,7 @@ pub fn edge_playing(c: &Chrome, tab: &TabId, side: Side) -> AnyElement {
         .unwrap_or_default();
     let emit = c.emit.clone();
     let target = tab.clone();
-    let radius = concentric(tab_radius(), (ITEM_HEIGHT - EDGE_PLAYING_BOX) / 2.0);
+    let radius = strip_control_radius(EDGE_PLAYING_BOX);
     let base = div()
         .id("strip-edge-playing")
         .debug_selector(|| "strip-edge-playing".into())
@@ -680,7 +669,7 @@ pub fn edge_playing(c: &Chrome, tab: &TabId, side: Side) -> AnyElement {
         .child(
             IconButton::new("strip-edge-playing-button", Icon::Speaker, c.p)
                 .square(EDGE_PLAYING_BOX, radius)
-                .glyph(12.0)
+                .glyph(crate::primitives::tokens::icon_size::L)
                 .color(p.text_secondary)
                 .fills(p.tab_hover, p.tab_pressed)
                 .tooltip(tip, c.p)
@@ -754,6 +743,22 @@ mod tests {
         TabId::new(s)
     }
 
+    #[test]
+    fn one_hidden_tab_is_counted_as_one_tab() {
+        assert_eq!(count_words(0), None);
+        assert_eq!(count_words(1).as_deref(), Some("1 tab out of view"));
+        assert_eq!(count_words(7).as_deref(), Some("7 tabs out of view"));
+    }
+
+    fn measures(needs: &dyn Fn(&TabId) -> bool) -> Measures<'_> {
+        Measures {
+            group_chip: &none,
+            folder_chip: &none,
+            needs_title: needs,
+            new_tab_room: NEW_TAB_ROOM,
+        }
+    }
+
     fn none(_: &GroupId) -> f32 {
         0.0
     }
@@ -763,12 +768,7 @@ mod tests {
     fn even(entries: &[Entry], active: &str, page: f32, folded: &[TabId]) -> StripLayout {
         let folded: HashSet<TabId> = folded.iter().cloned().collect();
         let needs = |t: &TabId| !folded.contains(t);
-        let m = Measures {
-            group_chip: &none,
-            folder_chip: &none,
-            needs_title: &needs,
-            new_tab_room: NEW_TAB_ROOM,
-        };
+        let m = measures(&needs);
         layout_strip(entries, &id(active), page, &m, EVEN_FIT, None)
     }
 
@@ -828,12 +828,7 @@ mod tests {
         let sleepers = vec![id("t7"), id("t3"), id("t5")];
         let page = 10.0 * (EVEN_CHIP_MIN + GAP) + NEW_TAB_ROOM - 40.0;
         let needs = all_titled();
-        let m = Measures {
-            group_chip: &none,
-            folder_chip: &none,
-            needs_title: &needs,
-            new_tab_room: NEW_TAB_ROOM,
-        };
+        let m = measures(&needs);
         let folded = folded_sleepers(&entries, &id("t0"), page, &m, &sleepers);
         assert_eq!(folded, vec![id("t7")]);
         let strip = even(&entries, "t0", page, &folded);
@@ -850,12 +845,7 @@ mod tests {
     #[test]
     fn the_active_tab_never_folds() {
         let needs = all_titled();
-        let m = Measures {
-            group_chip: &none,
-            folder_chip: &none,
-            needs_title: &needs,
-            new_tab_room: NEW_TAB_ROOM,
-        };
+        let m = measures(&needs);
         let folded = folded_sleepers(&tabs(30), &id("t7"), 1440.0, &m, &[id("t7"), id("t3")]);
         assert!(!folded.contains(&id("t7")));
         assert!(folded.contains(&id("t3")));
@@ -908,12 +898,7 @@ mod tests {
                 .collect();
             let folded: HashSet<TabId> = folded.iter().cloned().collect();
             let needs = |t: &TabId| !folded.contains(t);
-            let m = Measures {
-                group_chip: &none,
-                folder_chip: &none,
-                needs_title: &needs,
-                new_tab_room: NEW_TAB_ROOM,
-            };
+            let m = measures(&needs);
             layout_strip(&entries, &id("a"), 1000.0, &m, EVEN_FIT, Some(held))
         };
         let run = layout(&["a", "c", "d"], &after);
@@ -1130,12 +1115,7 @@ mod tests {
         let entries = tabs(20);
         let sleepers = vec![id("t5"), id("t9")];
         let needs = all_titled();
-        let m = Measures {
-            group_chip: &none,
-            folder_chip: &none,
-            needs_title: &needs,
-            new_tab_room: NEW_TAB_ROOM,
-        };
+        let m = measures(&needs);
         for page in 2540..=2600 {
             let page = page as f32;
             if 20.0 * EVEN_CHIP_MIN + 19.0 * GAP > strip_room(page, NEW_TAB_ROOM) {

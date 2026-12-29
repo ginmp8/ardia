@@ -1,5 +1,6 @@
 use ardia_ui::host::{PendingUpdate, UpdateChannel};
-use ardia_update_core::UpdateCpu;
+use ardia_update_core::{UpdateCpu, Version};
+use sha2::{Digest, Sha256};
 
 pub const MARKER_NAME: &str = "package-manager";
 pub const DNF_REPOSITORY_FILE: &str = "/etc/yum.repos.d/ardia.repo";
@@ -13,6 +14,8 @@ pub(crate) const ARCH_INSTRUCTIONS: &str = match CPU {
     UpdateCpu::X64 => "https://ardia.dev/docs/linux#arch-linux",
     UpdateCpu::Arm64 => "https://ardia.dev/docs/linux#manual-arch-installs",
 };
+pub(crate) const NIX_INSTRUCTIONS: &str =
+    "https://github.com/ardia-browser/ardia/blob/main/nix/README.md#updates-and-checks";
 pub const LATER: &str = "Later";
 
 pub(crate) const CPU: UpdateCpu = if cfg!(target_arch = "aarch64") {
@@ -20,6 +23,16 @@ pub(crate) const CPU: UpdateCpu = if cfg!(target_arch = "aarch64") {
 } else {
     UpdateCpu::X64
 };
+
+pub(crate) fn folder_name(version: &str, manifest: &[u8]) -> String {
+    format!("{version}+{:.16x}", Sha256::digest(manifest))
+}
+
+pub(crate) fn is_folder_name(name: &str) -> bool {
+    let (version, release) = name.split_once('+').unwrap_or((name, ""));
+    let hashed = release.len() == 16 && !release.contains(|c| !matches!(c, '0'..='9' | 'a'..='f'));
+    Version::parse(version).is_ok() && (hashed || version == name)
+}
 
 pub fn manifest_name(version: &str) -> String {
     match CPU {
@@ -50,6 +63,7 @@ pub enum PackageManager {
     Pacman,
     Rpm,
     Flatpak,
+    Nix,
     Package,
 }
 
@@ -59,6 +73,7 @@ impl PackageManager {
             PackageManager::Pacman => "linux_update_offers_pacman",
             PackageManager::Rpm => "linux_update_offers_rpm",
             PackageManager::Flatpak => "linux_update_offers_flatpak",
+            PackageManager::Nix => "linux_update_offers_nix",
             PackageManager::Package => "linux_update_offers_package",
         }
     }
@@ -89,6 +104,12 @@ impl PackageManager {
             PackageManager::Flatpak => {
                 "This Flatpak was installed from a .flatpak file, which flatpak update can't update: install the new .flatpak from its release page."
             }
+            PackageManager::Nix if nightly => {
+                "For this nightly, select the .nightly package in your Nix configuration. Once the flake includes it, run nix flake update ardia and rebuild."
+            }
+            PackageManager::Nix => {
+                "For this stable release, select the .default package in your Nix configuration. Once the flake includes it, run nix flake update ardia and rebuild."
+            }
             PackageManager::Package => {
                 "Another package manager installed Ardia, so update it there, or download the new version from its release page."
             }
@@ -107,6 +128,7 @@ pub fn read_marker(text: Option<&[u8]>) -> PackageManager {
         "pacman" => PackageManager::Pacman,
         "rpm" => PackageManager::Rpm,
         "flatpak" => PackageManager::Flatpak,
+        "nix" => PackageManager::Nix,
         _ => PackageManager::Package,
     }
 }
@@ -119,6 +141,16 @@ pub enum InstallKind {
     Managed,
     Unsupported(String),
     HelperFailed,
+}
+
+impl InstallKind {
+    pub fn no_helper() -> InstallKind {
+        InstallKind::Unsupported("noHelper".to_owned())
+    }
+
+    pub fn stays_true(&self) -> bool {
+        *self != InstallKind::HelperFailed && *self != InstallKind::no_helper()
+    }
 }
 
 pub fn read_kind(output: &str) -> InstallKind {
@@ -192,18 +224,22 @@ pub(crate) struct NoticeAction<'a> {
 
 impl UpdateNotice {
     pub(crate) fn action(&self) -> NoticeAction<'_> {
-        if self.manager == Some(PackageManager::Pacman) {
-            NoticeAction {
+        match self.manager {
+            Some(PackageManager::Pacman) => NoticeAction {
                 label: "View Update Instructions",
                 url: ARCH_INSTRUCTIONS,
                 count: "linux_update_arch_instructions_opens",
-            }
-        } else {
-            NoticeAction {
+            },
+            Some(PackageManager::Nix) => NoticeAction {
+                label: "View Update Instructions",
+                url: NIX_INSTRUCTIONS,
+                count: "linux_update_nix_instructions_opens",
+            },
+            _ => NoticeAction {
                 label: OPEN_RELEASE_PAGE,
                 url: &self.release_page,
                 count: "linux_update_release_page_opens",
-            }
+            },
         }
     }
 
@@ -268,40 +304,18 @@ pub fn install_failed(version: &str, shown_version: &str, reason: &str) -> Updat
     }
 }
 
-pub fn fetch_failed(failure: &crate::windows_updates::Failure) -> UpdateNotice {
-    UpdateNotice {
-        title: "Ardia couldn't get the update".to_owned(),
-        message: format!(
-            "{} You can get it from its release page.",
-            failure.sentence()
-        ),
-        release_page: RELEASES_PAGE.to_owned(),
-        manager: None,
-    }
-}
-
-pub(crate) struct Relaunch {
-    pub(crate) program: std::path::PathBuf,
-    pub(crate) data_dir: Option<std::path::PathBuf>,
-    pub(crate) engine_dir: Option<std::path::PathBuf>,
-    pub(crate) background: bool,
-}
-
 pub(crate) struct Found {
     pub(crate) channel: UpdateChannel,
     pub(crate) install: crate::linux_updates::Install,
     pub(crate) offer: crate::linux_updates::Offer,
 }
 
-pub(crate) static RELAUNCH: parking_lot::Mutex<Option<Relaunch>> = parking_lot::Mutex::new(None);
+pub(crate) static RELAUNCH: parking_lot::Mutex<Option<crate::relaunch::RelaunchTarget>> =
+    parking_lot::Mutex::new(None);
 
 thread_local! {
     static NOTICE_OPEN: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     pub(crate) static FOUND: std::cell::RefCell<Option<Found>> = const { std::cell::RefCell::new(None) };
-}
-
-pub(crate) fn names_data_dir(config: &crate::coordinator::CoordinatorConfig) -> bool {
-    config.scratch || config.data_dir_from_env
 }
 
 pub(crate) fn feed() -> Option<crate::linux_updates::Feed> {
@@ -356,9 +370,7 @@ pub(crate) fn has_other_channel_found(current: UpdateChannel) -> bool {
 }
 
 pub(crate) fn shows_steps(found: &Found, channel: UpdateChannel) -> bool {
-    found.channel == channel
-        && found.offer.package.is_none()
-        && found.install.kind != InstallKind::HelperFailed
+    found.channel == channel && found.offer.package.is_none() && found.install.kind.stays_true()
 }
 
 pub(crate) fn show_found_steps(channel: UpdateChannel) -> bool {
@@ -383,7 +395,8 @@ pub(crate) fn install_ready(
 ) {
     let after = backend.clone();
     let shown = ready.clone();
-    backend.install_ready(ready, move |installed| {
+    let version = ready.offer.version.clone();
+    let started = backend.install_ready(ready, move |installed| {
         let released = after.clone();
         if !crate::updater::platform::later_on(&coordinator, std::time::Duration::ZERO, move || {
             finish_install(&after, shown, channel, installed)
@@ -391,6 +404,15 @@ pub(crate) fn install_ready(
             released.install_handled();
         }
     });
+    if !started {
+        ardia_telemetry::counts::count("linux_update_install_failures");
+        log::warn!("[updater] the install of Ardia {version} didn't start");
+        show(install_failed(
+            &version,
+            &crate::updater::display_version(&version),
+            "install",
+        ));
+    }
 }
 
 pub(crate) fn show(notice: UpdateNotice) {
@@ -400,9 +422,8 @@ pub(crate) fn show(notice: UpdateNotice) {
     if coordinator.config().background {
         return log::info!("[updater] {}: {}", notice.title, notice.message);
     }
-    coordinator.effect(crate::coordinator::ShellEffect::UpdateNotice(
-        notice,
-        crate::counted::carried(),
+    coordinator.effect(crate::coordinator::ShellEffect::Platform(
+        crate::shell::PlatformEffect::UpdateNotice(notice, crate::counted::carried()),
     ));
 }
 
@@ -446,15 +467,16 @@ pub(crate) fn finish_install(
             }
             backend.forget_ready();
             *RELAUNCH.lock() = backend.relaunch_program(ready.kind).and_then(|program| {
-                crate::updater::platform::with_attached(|attached| Relaunch {
-                    program,
-                    data_dir: attached
-                        .named_data_dir
-                        .then(|| attached.data_dir.clone())
-                        .flatten(),
-                    engine_dir: attached.named_engine_dir.clone(),
-                    background: attached.background,
+                crate::updater::platform::with_attached(|attached| {
+                    crate::relaunch::RelaunchTarget::new(
+                        program,
+                        attached.data_dir.as_deref()?,
+                        attached.named_data_dir,
+                        attached.background,
+                        &attached.relaunch_flags,
+                    )
                 })
+                .flatten()
             });
             crate::updater::set_pending(Some(PendingUpdate::ready(
                 crate::updater::display_version(&version),
@@ -486,7 +508,9 @@ pub(crate) fn finish_install(
                         crate::updater::set_pending(Some(PendingUpdate::available(
                             crate::updater::display_version(&version),
                         )));
-                        crate::updater_progress::retire_desktop_ready();
+                        crate::updater::note_later(crate::updater::SwitchEvent::RetireReady);
+                        crate::updater::settle_now();
+                        crate::updater::notify_updates();
                     }
                 }
             }
@@ -499,43 +523,8 @@ pub(crate) fn finish_install(
     }
 }
 
-pub(crate) fn take_relaunch(quit_relaunches: bool) -> Option<Relaunch> {
+pub(crate) fn take_relaunch(quit_relaunches: bool) -> Option<crate::relaunch::RelaunchTarget> {
     quit_relaunches.then(|| RELAUNCH.lock().take()).flatten()
-}
-
-pub(crate) fn relaunch_command(
-    relaunch: &Relaunch,
-    lifeline: std::io::PipeReader,
-) -> std::process::Command {
-    let program = relaunch.program.display().to_string();
-    let engine_dir: Vec<String> = relaunch
-        .engine_dir
-        .iter()
-        .map(|dir| format!("--user-data-dir={}", dir.display()))
-        .collect();
-    let mut waiter = crate::gpu_access::waiter(lifeline, &program, &engine_dir);
-    if let Some(dir) = &relaunch.data_dir {
-        waiter.env(crate::cli::DATA_DIR_ENV, dir);
-    }
-    if relaunch.background {
-        waiter.env(crate::cli::BACKGROUND_ENV, "1");
-    }
-    waiter
-}
-
-pub fn relaunch_into_update(app: &crate::coordinator::AppCoordinator) {
-    let Some(relaunch) = take_relaunch(app.quit_relaunches()) else {
-        return;
-    };
-    let started = std::io::pipe().and_then(|(lifeline, keep)| {
-        crate::spawn::spawn(&mut relaunch_command(&relaunch, lifeline))?;
-        std::mem::forget(keep);
-        Ok(())
-    });
-    match started {
-        Ok(()) => ardia_telemetry::counts::count("linux_update_relaunches"),
-        Err(problem) => log::warn!("[updater] couldn't relaunch into the update: {problem}"),
-    }
 }
 
 pub fn present_notice(
@@ -604,10 +593,11 @@ pub(crate) fn present_with(
 mod tests {
     use super::*;
 
-    const MANAGERS: [PackageManager; 4] = [
+    const MANAGERS: [PackageManager; 5] = [
         PackageManager::Pacman,
         PackageManager::Rpm,
         PackageManager::Flatpak,
+        PackageManager::Nix,
         PackageManager::Package,
     ];
 
@@ -713,6 +703,24 @@ mod tests {
     }
 
     #[test]
+    fn nix_offers_name_the_package_for_the_offered_release() {
+        let manager = read_marker(Some(b"nix\n"));
+        for (version, package) in [("0.2.99", ".default"), ("0.2.99-nightly.1", ".nightly")] {
+            let notice = managed(manager, RpmRepositories::NONE, version);
+            assert_eq!(notice.action().label, "View Update Instructions");
+            assert!(
+                notice
+                    .action()
+                    .url
+                    .ends_with("/nix/README.md#updates-and-checks")
+            );
+            assert!(notice.message.contains(package));
+            assert!(notice.message.contains("nix flake update ardia"));
+            assert!(notice.message.contains("rebuild"));
+        }
+    }
+
+    #[test]
     fn each_manager_gets_its_own_steps() {
         let rpm = managed(PackageManager::Rpm, RpmRepositories::BOTH, "0.2.99");
         assert!(rpm.message.contains("sudo dnf upgrade ardia"));
@@ -755,7 +763,7 @@ mod tests {
             let notice = managed(manager, RpmRepositories::BOTH, "0.2.99");
             assert_eq!(notice.title, "Ardia 0.2.99 is available");
             assert!(notice.message.starts_with("You have Ardia 0.2.51. "));
-            if manager != PackageManager::Pacman {
+            if !matches!(manager, PackageManager::Pacman | PackageManager::Nix) {
                 assert_eq!(notice.action().url, format!("{RELEASES_PAGE}/tag/v0.2.99"));
                 assert_eq!(notice.alert().buttons[0].label.as_ref(), OPEN_RELEASE_PAGE);
             }
@@ -872,6 +880,7 @@ mod tests {
                 "linux_update_offers_pacman",
                 "linux_update_offers_rpm",
                 "linux_update_offers_flatpak",
+                "linux_update_offers_nix",
                 "linux_update_offers_package"
             ]
         );

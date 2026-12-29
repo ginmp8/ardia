@@ -24,13 +24,16 @@
 #include "base/auto_reset.h"
 #include "base/callback_list.h"
 #include "base/time/time.h"
+#include "base/timer/timer.h"
 #include "components/zoom/zoom_observer.h"
 #include "components/web_modal/web_contents_modal_dialog_host.h"
+#include "content/public/browser/weak_document_ptr.h"
 #include "content/public/browser/web_contents.h"
 #include "extensions/browser/extension_install_prompt_client.h"
 #include "content/public/browser/web_contents_observer.h"
 #include "content/public/browser/web_contents_user_data.h"
 #include "ui/views/widget/widget_observer.h"
+#include "ui/base/ui_base_types.h"
 #include "ui/base/window_open_disposition.h"
 #include "ui/gfx/geometry/rect.h"
 #include "url/gurl.h"
@@ -45,6 +48,7 @@
 class Browser;
 class BrowserWindow;
 class Profile;
+class ScopedProfileKeepAlive;
 
 namespace extensions {
 class InstallPromptData;
@@ -96,6 +100,9 @@ class WindowHost : public TabStripModelObserver,
   static bool AnyTabAskingBeforeLeaving();
   static void ResumeClosesAfterLeaveAsk();
   static void CloseBrowserlessWindows();
+  static void HoldStartingProfile(Profile* profile);
+  static void ReleaseProfileKeepAlives(const Profile* profile);
+  static void ReleaseAllProfileKeepAlives();
   void SetActiveProfile(Profile* profile);
   Profile* active_profile() const { return active_profile_.get(); }
   void NoteHostActivated(Browser* browser);
@@ -103,7 +110,8 @@ class WindowHost : public TabStripModelObserver,
   void RequestActivation(Browser* browser);
   void OnWidgetActivationChanged(views::Widget* widget, bool active) override;
   bool IsActiveBrowser(const Browser* browser) const;
-  void set_internal(bool internal) { internal_ = internal; }
+  void set_internal(bool internal);
+  bool HoldsProfileKeepAlive(const Profile* profile) const;
   bool internal() const { return internal_; }
   void set_automation(bool automation) { automation_ = automation; }
   bool automation() const { return automation_; }
@@ -144,6 +152,7 @@ class WindowHost : public TabStripModelObserver,
                               const TabStripModelChange& change,
                               const TabStripSelectionChange& selection) override;
 
+  ui::ZOrderLevel GetZOrderLevel() const;
   gfx::NativeView GetHostView() const override;
   gfx::Point GetDialogPosition(const gfx::Size& size) override;
   bool ShouldActivateDialog() const override;
@@ -164,6 +173,7 @@ class WindowHost : public TabStripModelObserver,
   void CommitClose();
   void CloseWidget();
   void FinishWidgetClose(bool immediate);
+  void HoldActiveProfile();
   int DownloadsCancelledByClose() const;
 
   __weak ArdiaCoreWindow* owner_;
@@ -174,6 +184,7 @@ class WindowHost : public TabStripModelObserver,
   std::map<Profile*, raw_ptr<Browser>> browsers_;
   std::map<const Browser*, base::CallbackListSubscription> close_cancelled_;
   base::WeakPtr<Profile> active_profile_;
+  std::unique_ptr<ScopedProfileKeepAlive> active_profile_keep_alive_;
   CloseState close_state_ = CloseState::kOpen;
   raw_ptr<Browser> asking_ = nullptr;
   bool waiting_for_leave_ask_ = false;
@@ -219,7 +230,8 @@ bool HostExtensionSidePanel(content::WebContents* contents,
                             bool open);
 
 bool HostExtensionActionPopup(content::WebContents* contents,
-                              const std::string& extension_id);
+                              const std::string& extension_id,
+                              int request);
 
 bool HostExtensionActionShortcut(content::WebContents* contents,
                                  const std::string& extension_id);
@@ -270,6 +282,8 @@ class ACWebContentsDelegate : public BrowserWebContentsDelegate {
                             base::RepeatingClosure hang_monitor_restarter) override;
   void RendererResponsive(content::WebContents* source,
                           content::RenderWidgetHost* render_widget_host) override;
+  content::JavaScriptDialogManager* GetJavaScriptDialogManager(
+      content::WebContents* source) override;
   void CloseContents(content::WebContents* source) override;
   void BeforeUnloadFired(content::WebContents* source,
                          bool proceed,
@@ -341,17 +355,19 @@ class TabBridge : public content::WebContentsObserver,
       close_step_ = CloseStep::kClosedByHost;
     }
   }
-  void CloseAfterUnloadHandlers(bool window_closing);
+  void CloseAfterUnloadHandlers(bool already_asked);
   void StartUnload();
   void EnforceCloseDeadline(bool unload_given);
   bool closing_after_unload() const {
     return close_step_ >= CloseStep::kAwaitingBeforeUnload;
   }
   void AskBeforeLeaving(base::OnceCallback<void(bool)> answer);
+  void LeaveQuestionShown() { leave_document_ = {}; }
+  void EndSilentPage(int document);
   bool TakeAnsweredLeaveAsk();
   void AnswerLeaveAsk(bool leave);
   bool asking_before_leaving() const { return !leave_answer_.is_null(); }
-  void CloseAfterLeaveAsk() { close_after_leave_ask_ = true; }
+  void CloseAfterLeaveAsk();
   bool holds_leave_ask() const {
     return asking_before_leaving() || close_after_leave_ask_;
   }
@@ -432,10 +448,15 @@ class TabBridge : public content::WebContentsObserver,
   float pinch_scale_ = 1;
   CloseStep close_step_ = CloseStep::kOpen;
   base::OnceCallback<void(bool)> leave_answer_;
+  content::WeakDocumentPtr leave_document_;
+  base::TimeTicks leave_deadline_;
   bool leave_ask_answered_ = false;
-  base::TimeTicks leave_approved_until_;
   int leave_ask_generation_ = 0;
   bool close_after_leave_ask_ = false;
+  static constexpr base::TimeDelta kCloseStepDeadline = base::Seconds(2);
+  std::optional<int> silent_close_document_;
+  base::OneShotTimer silent_close_timer_;
+  void FinishSilentClose();
   int32_t temporary_id_ = 0;
   int32_t temporary_source_id_ = 0;
   bool made_ahead_ = false;

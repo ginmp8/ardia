@@ -1,8 +1,20 @@
-use std::io::Write as _;
-use std::path::Path;
+#[cfg(unix)]
+#[path = "control_approvals/unix.rs"]
+mod platform;
+#[cfg(not(unix))]
+#[path = "control_approvals/non_unix.rs"]
+mod platform;
 
+use std::collections::HashMap;
+use std::io::Write as _;
+use std::path::{Path, PathBuf};
+
+use ardia_fs::fs_modes::UnixMode as _;
+use ardia_fs::settled_times::AskedAt;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+
+use crate::control_scope::PerScope;
 
 pub const FILE_NAME: &str = "ArdiaControlApprovals.json";
 pub const MAX_ENTRIES: usize = 64;
@@ -48,17 +60,84 @@ pub struct Loaded {
     pub problem: Option<String>,
 }
 
+struct CachedApprovals {
+    stamp: platform::FileStamp,
+    entries: Vec<StoredApproval>,
+}
+
+const APPROVALS_CACHE_LIMIT: usize = 32;
+
+static APPROVALS_CACHE: PerScope<HashMap<PathBuf, CachedApprovals>> = PerScope::new();
+
+fn evict_cache(path: &Path) {
+    APPROVALS_CACHE.with(|cache| {
+        cache.remove(path);
+    });
+}
+
+fn cached_entries(path: &Path, meta: &std::fs::Metadata) -> Option<Vec<StoredApproval>> {
+    let stamp = platform::stamp_of(meta)?;
+    APPROVALS_CACHE.with(|cache| {
+        cache
+            .get(path)
+            .filter(|cached| cached.stamp == stamp)
+            .map(|cached| cached.entries.clone())
+    })
+}
+
+fn remember_entries(
+    path: &Path,
+    meta: &std::fs::Metadata,
+    entries: &[StoredApproval],
+    asked_at: AskedAt,
+) {
+    let Some(stamp) = platform::stamp_of(meta) else {
+        return;
+    };
+    if !asked_at.sees_every_later_change_to(meta) {
+        evict_cache(path);
+        return;
+    }
+    APPROVALS_CACHE.with(|cache| {
+        if cache.len() >= APPROVALS_CACHE_LIMIT {
+            cache.clear();
+        }
+        cache.insert(
+            path.to_path_buf(),
+            CachedApprovals {
+                stamp,
+                entries: entries.to_vec(),
+            },
+        );
+    });
+}
+
+fn filter_live(entries: Vec<StoredApproval>, now_seconds: f64) -> Loaded {
+    let live: Vec<StoredApproval> = entries
+        .into_iter()
+        .filter(|entry| entry.live(now_seconds))
+        .collect();
+    let skip = live.len().saturating_sub(MAX_ENTRIES);
+    Loaded {
+        entries: live.into_iter().skip(skip).collect(),
+        problem: None,
+    }
+}
+
 pub fn load(dir: &Path, now_seconds: f64) -> Loaded {
     let path = dir.join(FILE_NAME);
+    let asked_at = AskedAt::now();
     let (file, meta) = match crate::opened_file::open(&path, crate::opened_file::Links::Refuse) {
         crate::opened_file::Opened::File(file, meta) => (file, meta),
         crate::opened_file::Opened::Missing => {
+            evict_cache(&path);
             return Loaded {
                 entries: Vec::new(),
                 problem: None,
             };
         }
         crate::opened_file::Opened::Failed(error) if crate::opened_file::is_link_error(&error) => {
+            evict_cache(&path);
             return Loaded {
                 entries: Vec::new(),
                 problem: Some(format!(
@@ -67,13 +146,15 @@ pub fn load(dir: &Path, now_seconds: f64) -> Loaded {
             };
         }
         crate::opened_file::Opened::Failed(error) => {
+            evict_cache(&path);
             return Loaded {
                 entries: Vec::new(),
                 problem: Some(format!("Couldn't read {FILE_NAME} ({error}).")),
             };
         }
     };
-    if !private_file(&meta) || meta.len() > MAX_BYTES {
+    if !platform::private_file(&meta) || meta.len() > MAX_BYTES {
+        evict_cache(&path);
         return Loaded {
             entries: Vec::new(),
             problem: Some(format!(
@@ -81,37 +162,24 @@ pub fn load(dir: &Path, now_seconds: f64) -> Loaded {
             )),
         };
     }
+    if let Some(entries) = cached_entries(&path, &meta) {
+        return filter_live(entries, now_seconds);
+    }
     let parsed = crate::opened_file::read_limited(file, MAX_BYTES)
         .and_then(|bytes| serde_json::from_slice::<Vec<StoredApproval>>(&bytes).ok());
     match parsed {
         Some(entries) => {
-            let live: Vec<StoredApproval> = entries
-                .into_iter()
-                .filter(|entry| entry.live(now_seconds))
-                .collect();
-            let skip = live.len().saturating_sub(MAX_ENTRIES);
+            remember_entries(&path, &meta, &entries, asked_at);
+            filter_live(entries, now_seconds)
+        }
+        None => {
+            evict_cache(&path);
             Loaded {
-                entries: live.into_iter().skip(skip).collect(),
-                problem: None,
+                entries: Vec::new(),
+                problem: Some(format!("{FILE_NAME} is damaged, so Ardia ignores it.")),
             }
         }
-        None => Loaded {
-            entries: Vec::new(),
-            problem: Some(format!("{FILE_NAME} is damaged, so Ardia ignores it.")),
-        },
     }
-}
-
-#[cfg(unix)]
-fn private_file(meta: &std::fs::Metadata) -> bool {
-    use std::os::unix::fs::MetadataExt;
-    let me = unsafe { libc::getuid() };
-    meta.file_type().is_file() && meta.uid() == me && meta.mode() & 0o077 == 0
-}
-
-#[cfg(not(unix))]
-fn private_file(meta: &std::fs::Metadata) -> bool {
-    meta.file_type().is_file()
 }
 
 pub fn read_wire(dir: &Path, now_seconds: f64, doorbell: bool) -> Value {
@@ -162,12 +230,7 @@ fn save(dir: &Path, entries: &[StoredApproval]) -> Result<(), String> {
     let data = serde_json::to_vec(entries).map_err(|e| e.to_string())?;
     let temporary = dir.join(format!(".{FILE_NAME}.{}", std::process::id()));
     let mut options = std::fs::OpenOptions::new();
-    options.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
+    options.write(true).create_new(true).unix_mode(0o600);
     let written = options
         .open(&temporary)
         .and_then(|mut file| {
@@ -179,6 +242,7 @@ fn save(dir: &Path, entries: &[StoredApproval]) -> Result<(), String> {
         let _ = std::fs::remove_file(&temporary);
         return Err(error.to_string());
     }
+    evict_cache(&dir.join(FILE_NAME));
     Ok(())
 }
 
@@ -280,6 +344,26 @@ mod tests {
                 .expect("file")
                 .mode();
             assert_eq!(mode & 0o777, 0o600);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_file_is_only_remembered_once_a_later_change_would_show_in_its_times() {
+        use ardia_fs::settled_times::{FILE_TIME_STEP, clock::after_the_last_change};
+        let dir = tempfile::tempdir().expect("dir");
+        write(
+            dir.path(),
+            r#"[{"key":"a","name":"n","signedBy":"x","added":1}]"#,
+        );
+        let path = dir.path().join(FILE_NAME);
+        let remembered = || {
+            assert_eq!(load(dir.path(), 50.0).entries.len(), 1);
+            let meta = std::fs::metadata(&path).expect("meta");
+            cached_entries(&path, &meta).is_some()
+        };
+        for (after, kept) in [(std::time::Duration::ZERO, false), (FILE_TIME_STEP, true)] {
+            assert_eq!(after_the_last_change(&path, after, remembered), kept);
         }
     }
 }

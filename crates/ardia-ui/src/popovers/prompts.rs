@@ -15,17 +15,21 @@ pub fn request_id(tab: &Tab, index: usize) -> String {
     format!("{}#{index}", tab.id)
 }
 
+pub fn downloads_running(count: usize) -> SharedString {
+    if count == 1 {
+        SharedString::new_static("A download is still in progress")
+    } else {
+        format!("{count} downloads are still in progress").into()
+    }
+}
+
 pub fn close_with_downloads(c: &Chrome, page: Rect, count: usize) -> AnyElement {
     let body = prompt_body(
         c,
         PromptBody {
             icons: vec!["arrow.down.circle"],
             image: None,
-            title: if count == 1 {
-                SharedString::new_static("A download is still in progress")
-            } else {
-                format!("{count} downloads are still in progress").into()
-            },
+            title: downloads_running(count),
             message: Some("Closing this window cancels them.".into()),
             detail: Vec::new(),
             buttons: vec![
@@ -46,7 +50,7 @@ pub fn close_with_downloads(c: &Chrome, page: Rect, count: usize) -> AnyElement 
             ],
         },
     );
-    let left = page.x + (page.w - WIDTH) / 2.0;
+    let left = crate::window::overlay_stage::centred_left(c.layout, page, WIDTH);
     let edge =
         crate::window::caption_buttons::page_top_clear_of_corner(c.layout, left, WIDTH, page.y);
     div()
