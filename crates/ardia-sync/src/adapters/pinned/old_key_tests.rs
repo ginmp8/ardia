@@ -2857,3 +2857,441 @@ fn an_opened_copy_at_the_pins_own_address_closes_with_its_pin() {
         assert!(!b.store.snapshot().tabs.contains_key(&behind), "{place:?}");
     }
 }
+
+fn fall_asleep_on(m: &Mac, url: &str, title: &str) -> TabId {
+    let tab = pinned_tab(m, MAIL);
+    show(m, &tab, url, title);
+    let window = m.store.snapshot().tabs[&tab].window_id.clone();
+    open(m, &window, OTHER);
+    let tabs = vec![tab.clone()];
+    edit(m, Action::SleepTabs { tabs });
+    tab
+}
+
+#[test]
+fn a_sleeping_pin_keeps_its_page_when_somebody_changes_a_pin() {
+    let changes = [None, Some(Change::Renames), Some(Change::GivesAnIcon)];
+    let cases = PLACES.into_iter().flat_map(|p| changes.map(|c| (p, c)));
+    let mut lost = Vec::new();
+    for (place, change) in cases {
+        let (mut macs, _folder) = three_with_a_pin(place, false);
+        let [a, b, c] = &macs;
+        let tab = fall_asleep_on(b, NEWS, "News");
+        settle(&[b, a, c]);
+        settle(&[a, b, c]);
+        match change {
+            Some(change) => make(a, change),
+            None => change_docs(a),
+        }
+        settle(&[a, b, c]);
+        settle(&[a, b, c]);
+        assert!(change.is_none_or(|change| has(b, change)), "{place:?}");
+        restart(&mut macs[1]);
+        let s = macs[1].store.snapshot();
+        if s.tabs[&tab].url != NEWS {
+            lost.push(format!("{place:?} {change:?}: {}", s.tabs[&tab].url));
+        }
+    }
+    assert!(lost.is_empty(), "lost: {lost:#?}");
+}
+
+#[test]
+fn a_sleeping_pin_takes_a_new_address_or_page() {
+    for place in PLACES {
+        let (macs, _folder) = three_with_a_pin(place, false);
+        let [a, b, c] = &macs;
+        let tab = fall_asleep_on(b, NEWS, "News");
+        settle(&[b, a, c]);
+        settle(&[a, b, c]);
+        let on_a = pinned_tab(a, MAIL);
+        if place == PinPlace::Folder {
+            show(a, &on_a, CHANGED, "Changed");
+        } else {
+            let url = Some(CHANGED.into());
+            edit(a, Action::SetPinnedUrl { tab: on_a, url });
+        }
+        settle(&[a, b, c]);
+        assert_eq!(b.store.snapshot().tabs[&tab].url, CHANGED, "{place:?}");
+    }
+}
+
+#[test]
+fn a_sleeping_pin_that_is_moved_into_a_folder_takes_the_page_shared_there() {
+    for place in [PinPlace::Loose, PinPlace::TopApp] {
+        for restarts in [false, true] {
+            let case = format!("{place:?}, restarts {restarts}");
+            let (mut macs, _folder) = three_with_a_pin(place, false);
+            let [a, b, c] = &macs;
+            let tab = fall_asleep_on(b, NEWS, "News");
+            settle(&[b, a, c]);
+            show(a, &pinned_tab(a, MAIL), CHANGED, "Changed");
+            settle(&[a, b, c]);
+            assert_eq!(b.store.snapshot().tabs[&tab].url, NEWS, "{case}");
+            make(a, Change::Moves);
+            a.cycles(1);
+            b.cycles(1);
+            if restarts {
+                let saved = (*b.store.snapshot()).clone();
+                crate::rebase_tests::relaunch(&mut macs[1], saved, "again");
+            }
+            let [a, b, c] = &macs;
+            settle(&[b, a, c]);
+            settle(&[b, a, c]);
+            assert!(has(b, Change::Moves), "{case}");
+            for m in &macs {
+                assert_eq!(page_told(m).0, CHANGED, "{case}: {}", m.name);
+            }
+            let on_c = pinned_tab(c, MAIL);
+            assert_eq!(c.store.snapshot().tabs[&on_c].url, CHANGED, "{case}");
+        }
+    }
+}
+
+#[test]
+fn a_sleeping_pin_that_is_moved_out_of_its_folder_is_back_at_its_own_address() {
+    let (macs, _folder) = three_with_a_pin(PinPlace::Folder, false);
+    let [a, b, c] = &macs;
+    let tab = fall_asleep_on(b, NEWS, "News");
+    settle(&[b, a, c]);
+    assert_eq!(page_told(c).0, NEWS);
+    let tabs = vec![pinned_tab(a, MAIL)];
+    edit(a, Action::DropPinnedRows { tabs, before: None });
+    settle(&[a, b, c]);
+    settle(&[b, a, c]);
+    assert!(b.store.snapshot().tabs[&tab].pin.is_some());
+    for m in [b, c] {
+        let on_m = pinned_tab(m, MAIL);
+        assert_eq!(m.store.snapshot().tabs[&on_m].url, MAIL, "{}", m.name);
+        assert_eq!(page_told(m), (MAIL.into(), "Mail".into()), "{}", m.name);
+    }
+}
+
+#[test]
+fn a_waiting_page_of_a_sleeping_pin_undoes_nothing_after_a_restart() {
+    for place in PLACES {
+        let (mut macs, _folder) = three_with_a_pin(place, false);
+        make(&macs[0], Change::Renames);
+        macs[0].cycles(1);
+        let b = &macs[1];
+        let tab = pinned_tab(b, MAIL);
+        show(b, &tab, NEWS, "News");
+        let window = b.store.snapshot().tabs[&tab].window_id.clone();
+        open(b, &window, OTHER);
+        b.cycles(1);
+        let tabs = vec![tab.clone()];
+        edit(b, Action::SleepTabs { tabs });
+        let saved = (*b.store.snapshot()).clone();
+        crate::rebase_tests::relaunch(&mut macs[1], saved, "again");
+        let [a, b, c] = &macs;
+        assert!(b.store.snapshot().tabs[&tab].page.is_asleep());
+        make(a, Change::GivesAnIcon);
+        a.cycles(1);
+        b.cycles(1);
+        settle(&[a, b, c]);
+        settle(&[a, b, c]);
+        for m in &macs {
+            assert!(has(m, Change::Renames), "{place:?}: {}", m.name);
+            assert!(has(m, Change::GivesAnIcon), "{place:?}: {}", m.name);
+            assert_eq!(page_told(m).1, "News", "{place:?}: {}", m.name);
+        }
+        assert_eq!(b.store.snapshot().tabs[&tab].url, NEWS, "{place:?}");
+    }
+}
+
+fn own_addresses(macs: &[Mac; 3]) -> [Vec<String>; 3] {
+    macs.each_ref().map(|m| {
+        let s = m.store.snapshot();
+        let members = pinned_group_members(&s.groups);
+        let pins = s.tabs.values().filter(|t| members.contains(&t.id));
+        let homes = pins.map(|t| t.pin_home().to_owned());
+        homes.filter(|home| home != DOCS).collect()
+    })
+}
+
+fn sync_in_order(macs: &[Mac; 3], order: &str) {
+    for who in order.bytes() {
+        macs[usize::from(who - b'a')].cycles(1);
+    }
+}
+
+fn come_back_on_another_page(is_moved: bool) -> ([Mac; 3], tempfile::TempDir, TabId) {
+    let (macs, folder) = three_with_a_folder(false, false);
+    let [a, b, c] = &macs;
+    let group = {
+        let s = a.store.snapshot();
+        let docs = pinned_tab(a, DOCS);
+        s.group_of(docs.as_str()).expect(DOCS).id.clone()
+    };
+    let tab = pinned_tab(a, MAIL);
+    let tabs = vec![tab.clone()];
+    edit(
+        a,
+        Action::DropIntoGroup {
+            group,
+            tabs: tabs.clone(),
+        },
+    );
+    settle(&[a, b, c]);
+    assert_eq!(own_addresses(&macs), [[MAIL]; 3]);
+    unpin_by_hand(c);
+    settle(&[c, b]);
+    wait_for_later_time(&macs);
+    go_on(a, &tab, CHANGED, true);
+    if is_moved {
+        let (name, pinned) = ("New".into(), true);
+        edit(a, Action::GroupTabs { tabs, name, pinned });
+    }
+    (macs, folder, tab)
+}
+
+#[test]
+fn a_pin_that_comes_back_on_another_page_brings_its_own_address_with_it() {
+    let orders = ["abc", "abb", "acc", "abcbc", "acbbc", "abcabc"];
+    let cases = orders
+        .into_iter()
+        .flat_map(|order| [(order, true), (order, false)]);
+    for (order, is_moved) in cases {
+        let (macs, _folder, tab) = come_back_on_another_page(is_moved);
+        let [a, b, c] = &macs;
+        if !is_moved {
+            make(a, Change::Renames);
+        }
+        sync_in_order(&macs, order);
+        settle(&[b, c]);
+        assert_eq!(own_addresses(&macs), [[MAIL]; 3], "{order}");
+        settle(&[a, b, c]);
+        assert_eq!(own_addresses(&macs), [[MAIL]; 3], "{order}, all");
+        go_on(a, &tab, NEWS, true);
+        settle(&[a, b, c]);
+        assert_eq!(own_addresses(&macs), [[MAIL]; 3], "{order}, going on");
+    }
+}
+
+#[test]
+fn a_returned_pins_address_stays_or_changes_as_people_want_before_the_second_sync() {
+    for sets_the_address in [false, true] {
+        let (macs, _folder, _tab) = come_back_on_another_page(true);
+        let [a, b, c] = &macs;
+        sync_in_order(&macs, "ab");
+        let s = b.store.snapshot();
+        let members = pinned_group_members(&s.groups);
+        let mut pins = s
+            .tabs
+            .values()
+            .filter(|t| members.contains(&t.id) && t.pin_home() != DOCS);
+        let on_b = pins.next().expect("the pin is back").id.clone();
+        let want = if sets_the_address {
+            let (tab, url) = (on_b, Some(CHANGED.into()));
+            edit(b, Action::SetPinnedUrl { tab, url });
+            CHANGED
+        } else {
+            go_on(b, &on_b, NEWS, true);
+            MAIL
+        };
+        sync_in_order(&macs, "bbc");
+        settle(&[a, b, c]);
+        assert_eq!(
+            own_addresses(&macs),
+            [[want]; 3],
+            "sets it {sets_the_address}"
+        );
+    }
+}
+
+#[test]
+fn a_removed_pin_that_was_only_browsed_on_offline_stays_removed_with_its_page_open() {
+    for order in ["abc", "abbcc", "accbb"] {
+        let (macs, _folder, tab) = come_back_on_another_page(false);
+        let [a, b, c] = &macs;
+        sync_in_order(&macs, order);
+        settle(&[a, b, c]);
+        assert_eq!(
+            own_addresses(&macs),
+            [const { Vec::<String>::new() }; 3],
+            "{order}"
+        );
+        assert_eq!(a.store.snapshot().tabs[&tab].url, CHANGED, "{order}");
+    }
+}
+
+#[test]
+fn a_pin_that_leaves_its_folder_takes_no_address_record_along() {
+    let (macs, _folder) = three_with_a_folder(false, false);
+    let [a, b, c] = &macs;
+    put_into(a, "New");
+    settle(&[a, b, c]);
+    let tab = pinned_tab(b, MAIL);
+    let tabs = vec![tab.clone()];
+    edit(b, Action::RemoveFromGroups { tabs });
+    let pin = Some(TabPin::Row);
+    edit(b, Action::SetPin { tab, pin });
+    settle(&[b, a, c]);
+    settle(&[a, b, c]);
+    for m in &macs {
+        let inner = m.engine.inner.lock();
+        let records = inner.scopes.values().flat_map(|scope| scope.records.iter());
+        let mut homes = records.filter(|(key, _)| key.starts_with(PIN_HOME));
+        assert!(
+            homes.all(|(_, record)| record.v.is_null() || record.v == DOCS),
+            "{}",
+            m.name
+        );
+    }
+}
+
+#[test]
+fn an_address_is_never_sent_again_for_a_pin_that_stays_removed() {
+    for order in ["a", "b", "ab", "ba", "aab", "abcabc"] {
+        let (macs, _folder) = three_with_a_folder(false, false);
+        let [a, b, c] = &macs;
+        put_into(a, "New");
+        settle(&[a, b, c]);
+        let key = pinned_tab(a, MAIL);
+        unpin_by_hand(c);
+        settle(&[c]);
+        sync_in_order(&macs, order);
+        for m in &macs {
+            let inner = m.engine.inner.lock();
+            for scope in inner.scopes.values() {
+                let is_there = |prefix: &str| {
+                    let record = scope.records.get(&format!("{prefix}{key}"));
+                    record.is_some_and(|record| !record.v.is_null())
+                };
+                let [pin, own] = [PIN_TAB, PIN_HOME].map(is_there);
+                assert!(
+                    pin || !own,
+                    "{order}, {}: an address without its pin",
+                    m.name
+                );
+            }
+        }
+    }
+}
+
+type Files = BTreeMap<std::path::PathBuf, Vec<u8>>;
+
+fn files_in(folder: &std::path::Path) -> Files {
+    let mut files = Files::new();
+    for entry in std::fs::read_dir(folder).unwrap() {
+        let path = entry.unwrap().path();
+        if path.is_dir() {
+            files.extend(files_in(&path));
+        } else {
+            let bytes = std::fs::read(&path).unwrap();
+            files.insert(path, bytes);
+        }
+    }
+    files
+}
+
+fn put_files(folder: &std::path::Path, files: &Files) {
+    for path in files_in(folder)
+        .keys()
+        .filter(|path| !files.contains_key(*path))
+    {
+        std::fs::remove_file(path).unwrap();
+    }
+    for (path, bytes) in files {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        if std::fs::read(path).ok().as_ref() != Some(bytes) {
+            std::fs::write(path, bytes).unwrap();
+        }
+    }
+}
+
+#[test]
+fn a_pin_browsed_on_in_a_copy_of_the_folder_that_was_not_uploaded_keeps_its_address() {
+    for case in 0..6 {
+        let syncs_offline = [0, 1, 3][case % 3];
+        let order = ["ab", "bab"][case / 3];
+        let case = format!("{syncs_offline} syncs while offline, then {order}");
+        let (macs, folder) = three_with_a_pin(PinPlace::Folder, false);
+        let [a, b, c] = &macs;
+        assert_eq!(own_addresses(&macs), [[MAIL]; 3], "{case}");
+        let before = files_in(folder.path());
+        unpin_by_hand(c);
+        settle(&[c, b]);
+        let uploaded = files_in(folder.path());
+        wait_for_later_time(&macs);
+        let tab = pinned_tab(a, MAIL);
+        go_on(a, &tab, CHANGED, true);
+        put_files(folder.path(), &before);
+        a.cycles(syncs_offline);
+        let mut both = uploaded;
+        for (path, bytes) in files_in(folder.path()) {
+            if before.get(&path) != Some(&bytes) {
+                both.insert(path, bytes);
+            }
+        }
+        put_files(folder.path(), &both);
+        sync_in_order(&macs, order);
+        sync_in_order(&macs, "bbc");
+        settle(&[a, b, c]);
+        let found = own_addresses(&macs);
+        let is_back = syncs_offline > 0;
+        let want = if is_back {
+            vec![MAIL.to_owned()]
+        } else {
+            Vec::new()
+        };
+        assert!(found.iter().all(|own| *own == want), "{case}: {found:?}");
+        assert_eq!(a.store.snapshot().tabs[&tab].url, CHANGED, "{case}");
+    }
+}
+
+#[test]
+fn a_tab_that_became_the_pin_again_sends_no_page_until_somebody_goes_on_in_it() {
+    let mut replaced = Vec::new();
+    for case in 0..8 {
+        let [turned_off, was_loose, goes_on_later] = [1, 2, 4].map(|bit| case & bit != 0);
+        let case = format!("off {turned_off}, loose before {was_loose}, goes on {goes_on_later}");
+        let place = if was_loose {
+            PinPlace::Loose
+        } else {
+            PinPlace::Folder
+        };
+        let (macs, folder) = three_with_a_pin(place, false);
+        let [a, b, c] = &macs;
+        let left = pinned_tab(b, MAIL);
+        if turned_off {
+            a.engine.stop(false);
+        }
+        show(a, &pinned_tab(a, MAIL), CHANGED, "Changed");
+        unpin_by_hand(c);
+        settle(&[c, b]);
+        wait_for_later_time(&macs);
+        put_into(a, "New");
+        if turned_off {
+            a.engine
+                .enter_phrase(&pstr(folder.path()), &c.words())
+                .unwrap();
+        }
+        for m in [a, a, c, b] {
+            m.cycles(1);
+        }
+        assert_eq!(
+            pinned_tab(b, MAIL),
+            left,
+            "{case}: the open tab is the pin again"
+        );
+        assert_eq!(b.store.snapshot().tabs[&left].url, MAIL, "{case}");
+        show(c, &pinned_tab(c, MAIL), NEWS, "News");
+        c.cycles(1);
+        b.cycles(1);
+        settle(&[a, b, c]);
+        settle(&[a, b, c]);
+        if page_told(a).0 != NEWS {
+            replaced.push(format!("{case}: {:?}", page_told(a)));
+        }
+        if goes_on_later {
+            show(b, &left, OTHER, "Other");
+            settle(&[b, a, c]);
+            assert_eq!(page_told(a).0, OTHER, "{case}: a real page is sent");
+        }
+        assert!(
+            own_addresses(&macs).iter().all(|own| own == &[MAIL]),
+            "{case}"
+        );
+    }
+    assert!(replaced.is_empty(), "an older page won: {replaced:#?}");
+}
