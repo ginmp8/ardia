@@ -432,7 +432,7 @@ impl AppCoordinator {
     }
 
     fn open_private_link(&self, source: Option<&TabId>, url: String) {
-        let state = self.store.snapshot();
+        let state = self.shown_state();
         let profile = source.and_then(|tab| state.tab(tab.as_str())).map_or_else(
             || state.last_active_profile(),
             |listed| listed.profile_id.suggestion_source(),
