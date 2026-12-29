@@ -4699,7 +4699,7 @@ class AppHostShellHookTests(unittest.TestCase):
             for path in web_shell:
                 wanted |= set(assigned.findall(without_comments(path.read_text())))
             with self.subTest(platform):
-                self.assertEqual(sorted(wanted - installed - known), [])
+                self.assertEqual(sorted(wanted - installed), sorted(known - installed))
 
     @unittest.skipUnless(shutil.which(os.environ.get('CXX', 'c++')), 'no C++ compiler')
     def test_a_private_link_goes_to_the_app_instead_of_a_window_chromium_makes(self):
