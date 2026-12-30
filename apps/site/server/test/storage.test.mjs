@@ -13,21 +13,27 @@ registerHooks({
 
 const infra = new URL("../../../../infra/", import.meta.url);
 const groups = {};
-for (const file of globSync("*/hexclave.deploy.ts", { cwd: infra })) {
-  const name = dirname(file);
-  const referenced = [];
-  const { deploy, deploymentGroupId } = await import(new URL(`${name}/hexclave.deploy.ts`, infra));
-  const config = deploy({
-    secret: (secret) => `secret:${secret}`,
-    service: (service) => ({
-      hostname: () => {
-        referenced.push(service);
-        return `host:${service}`;
-      },
-    }),
-    hexclave: { projectId: "project", secretServerKey: "key" },
-  });
-  groups[name] = { deploymentGroupId, services: config.services, referenced };
+const initialSecretKey = process.env.HEXCLAVE_SECRET_SERVER_KEY;
+delete process.env.HEXCLAVE_SECRET_SERVER_KEY;
+try {
+  for (const file of globSync("*/hexclave.deploy.ts", { cwd: infra })) {
+    const name = dirname(file);
+    const referenced = [];
+    const { deploy, deploymentGroupId } = await import(new URL(`${name}/hexclave.deploy.ts`, infra));
+    const config = deploy({
+      secret: (secret) => `secret:${secret}`,
+      service: (service) => ({
+        hostname: () => {
+          referenced.push(service);
+          return `host:${service}`;
+        },
+      }),
+      hexclave: { projectId: "project", secretServerKey: "key" },
+    });
+    groups[name] = { deploymentGroupId, services: config.services, referenced, deploy };
+  }
+} finally {
+  if (initialSecretKey !== undefined) process.env.HEXCLAVE_SECRET_SERVER_KEY = initialSecretKey;
 }
 
 const envOf = (group, service) => groups[group].services[service].env;
@@ -78,5 +84,22 @@ test("each service has one owner and every reference resolves", () => {
   }
   for (const [name, group] of Object.entries(groups)) {
     for (const service of group.referenced) assert.ok(defined.has(service), `${name} points at ${service}, which no group defines`);
+  }
+});
+
+test("infra/feedback/hexclave.deploy.ts refuses accidental live deployment without explicit opt-in", () => {
+  const prevKey = process.env.HEXCLAVE_SECRET_SERVER_KEY;
+  const prevAllow = process.env.ARDIA_ALLOW_FEEDBACK_GROUP_DEPLOY;
+  try {
+    process.env.HEXCLAVE_SECRET_SERVER_KEY = "live-key";
+    delete process.env.ARDIA_ALLOW_FEEDBACK_GROUP_DEPLOY;
+    assert.throws(() => groups.feedback.deploy(), /ARDIA_ALLOW_FEEDBACK_GROUP_DEPLOY=1/);
+    process.env.ARDIA_ALLOW_FEEDBACK_GROUP_DEPLOY = "1";
+    assert.ok(groups.feedback.deploy().services[SERVICES.feedbackObjects]);
+  } finally {
+    if (prevKey === undefined) delete process.env.HEXCLAVE_SECRET_SERVER_KEY;
+    else process.env.HEXCLAVE_SECRET_SERVER_KEY = prevKey;
+    if (prevAllow === undefined) delete process.env.ARDIA_ALLOW_FEEDBACK_GROUP_DEPLOY;
+    else process.env.ARDIA_ALLOW_FEEDBACK_GROUP_DEPLOY = prevAllow;
   }
 });
