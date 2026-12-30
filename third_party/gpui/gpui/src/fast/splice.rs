@@ -2610,18 +2610,18 @@ mod dashboard_splice_tests {
         let notes = cx.read(|cx| dashboard.read(cx).notes.clone());
 
         cx.update_window(any_window, |_, window, cx| {
-            window.draw(cx).clear(cx);
+            window.draw(cx);
         })
         .unwrap();
         cx.run_until_parked();
         cx.update_window(any_window, |_, window, cx| {
             let focus = notes.read(cx).focus_handle.clone();
             focus.focus(window, cx);
-            window.draw(cx).clear(cx);
+            window.draw(cx);
         })
         .unwrap();
         cx.update_window(any_window, |_, window, cx| {
-            window.draw(cx).clear(cx);
+            window.draw(cx);
         })
         .unwrap();
 
@@ -2640,7 +2640,7 @@ mod dashboard_splice_tests {
                         }
                     });
                     let start = Instant::now();
-                    window.draw(cx).clear(cx);
+                    window.draw(cx);
                     start.elapsed().as_micros()
                 })
                 .unwrap();
@@ -2654,7 +2654,7 @@ mod dashboard_splice_tests {
         let idle_us = cx
             .update_window(any_window, |_, window, cx| {
                 let start = Instant::now();
-                window.draw(cx).clear(cx);
+                window.draw(cx);
                 start.elapsed().as_micros()
             })
             .unwrap();
@@ -2665,7 +2665,7 @@ mod dashboard_splice_tests {
             .unwrap();
         cx.update_window(any_window, |_, window, cx| {
             window.forget_retained_state();
-            window.draw(cx).clear(cx);
+            window.draw(cx);
         })
         .unwrap();
         let full_redraw_scene = cx
@@ -2682,7 +2682,7 @@ mod dashboard_splice_tests {
                         cx.notify();
                     });
                     let start = Instant::now();
-                    window.draw(cx).clear(cx);
+                    window.draw(cx);
                     start.elapsed().as_micros()
                 })
                 .unwrap();
@@ -2784,7 +2784,7 @@ mod dashboard_splice_tests {
         cx.update_window(any_window, |_, window, cx| {
             let focus = notes.read(cx).focus_handle.clone();
             focus.focus(window, cx);
-            window.draw(cx).clear(cx);
+            window.draw(cx);
         })
         .unwrap();
         let baseline = parent_renders.get();
@@ -2803,12 +2803,12 @@ mod dashboard_splice_tests {
                         input.backspace(cx);
                     }
                 });
-                window.draw(cx).clear(cx);
+                window.draw(cx);
             })
             .unwrap();
         }
         cx.update_window(any_window, |_, window, cx| {
-            window.draw(cx).clear(cx);
+            window.draw(cx);
         })
         .unwrap();
         assert_eq!(parent_renders.get(), baseline);
